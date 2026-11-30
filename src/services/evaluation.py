@@ -333,8 +333,16 @@ def _sanitize_completeness(
             )
         )
     ):
-        raise ProviderResponseError(
-            "Complete verdict lacks a material requirement or valid supporting evidence"
+        # A COMPLETE verdict must name each requirement and cite packed evidence for every
+        # answered one. One that can't be checked fails like missing evidence: it yields no
+        # partial or repair, and the policy moves on instead of ending the request.
+        return evaluation.model_copy(
+            update={
+                "passed": False,
+                "failure_type": CompletenessStatus.MISSING_RETRIEVAL_EVIDENCE,
+                "requirements": requirements,
+                "missing_information_available": False,
+            }
         )
     if evaluation.passed and not chunk_ids:
         return evaluation.model_copy(

@@ -981,15 +981,19 @@ async def test_invalid_draft_skips_judges_and_abstains(identity: Identity, draft
     assert attempt.decision and attempt.decision.hypothesis is RetryHypothesis.UNCLASSIFIED
 
 
-def test_malformed_complete_verdict_returns_503(
-    identity: Identity, make_settings: Callable[..., Settings]
+async def test_unverifiable_complete_verdict_fails_the_attempt_and_the_ladder_moves_on(
+    identity: Identity,
 ) -> None:
     repository = FakeRepository((make_chunk(CHUNK_ID),))
     model = FakeTextModel()
-    model.queue(GenerationDraft, GenerationDraft(answer="No [E1]."))
-    model.queue(AttributedFaithfulness, _attributed(("E1",)))
     model.queue(
-        CompletenessEvaluation, _complete_evaluation().model_copy(update={"requirements": ()})
+        GenerationDraft, GenerationDraft(answer="No [E1]."), GenerationDraft(answer="No [E1].")
+    )
+    model.queue(AttributedFaithfulness, _attributed(("E1",)), _attributed(("E1",)))
+    model.queue(
+        CompletenessEvaluation,
+        _complete_evaluation().model_copy(update={"requirements": ()}),
+        _complete_evaluation(),
     )
     handler = build_orchestrator(
         model=model,
@@ -997,13 +1001,18 @@ def test_malformed_complete_verdict_returns_503(
         vector_store=hit_store(),
         policy=PolicyConfig(verify_answers=True),
     )
-    with TestClient(
-        make_app(make_context(make_settings(), query=handler, repository=repository))
-    ) as client:
-        response = client.post(
-            "/v1/rag/query", headers=TRUSTED_HEADERS, json={"message": "Is it supported?"}
-        )
-    assert response.status_code == 503
+
+    response = await handler.query(identity, QueryRequest(message="Is it supported?"))
+
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.strategy is RECALL
+    trace = repository.traces[response.request_id]
+    assert trace.error_code is None
+    assert trace.attempted_strategies == (HAPPY, RECALL)
+    first = trace.attempts[0]
+    assert first.completeness is not None and not first.completeness.passed
+    assert first.decision is not None
+    assert first.decision.hypothesis is RetryHypothesis.LOW_RECALL
 
 
 @pytest.mark.parametrize(
@@ -2252,7 +2261,7 @@ async def test_blank_repair_cannot_replace_an_earlier_verified_partial(
     assert model.calls.count(AttributedFaithfulness) == 1
 
 
-async def test_malformed_complete_verdict_salvages_an_earlier_verified_partial(
+async def test_unverifiable_complete_verdict_keeps_an_earlier_verified_partial(
     identity: Identity,
 ) -> None:
     repository = FakeRepository((make_chunk(CHUNK_ID),))
@@ -2273,17 +2282,18 @@ async def test_malformed_complete_verdict_salvages_an_earlier_verified_partial(
         model=model,
         repository=repository,
         vector_store=hit_store(),
-        policy=PolicyConfig(verify_answers=True),
+        policy=PolicyConfig(max_strategies=2, verify_answers=True),
     )
 
     response = await handler.query(identity, QueryRequest(message="Explain the feature"))
 
+    # The unverifiable verdict only fails its own attempt, so the ladder ends normally.
     assert response.status is ResultStatus.VERIFIED_PARTIAL
-    assert response.metadata.degraded is True
+    assert response.metadata.degraded is False
     assert response.answer.startswith("Advantages [1].")
     assert response.unanswered_requirements == ("limitations",)
     trace = repository.traces[response.request_id]
-    assert trace.error_code == "ProviderResponseError"
+    assert trace.error_code is None
     assert trace.attempted_strategies == (HAPPY, RECOVERY)
     assert trace.final_source_ids == (CHUNK_ID,)
 

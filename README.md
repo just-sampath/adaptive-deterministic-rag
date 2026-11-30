@@ -407,10 +407,10 @@ every marker's labels all support the claim at that position and no material cla
 Swapped, partly wrong or missing citations fail, and the single repair receives the same table to
 correct them. A draft with more than 32 markers, or more than 32 labels in one marker, is rejected
 without judging. `COMPLETE` also needs at least one named requirement, and every answered
-requirement must cite packed evidence. A judge that reports `COMPLETE` without that is treated as a
-provider error: an earlier verified partial is returned if one exists, otherwise the request fails
-with 503. The cited chunks become the answer's sources. Judge quality still limits how well this
-catches a wrong but plausible citation.
+requirement must cite packed evidence. A judge that reports `COMPLETE` without that fails the
+attempt as missing retrieval evidence, and the policy moves to the next unused strategy. The cited
+chunks become the answer's sources. Judge quality still limits how well this catches a wrong but
+plausible citation.
 
 Before delivery, MongoDB rechecks every packed passage from the selected answer, including
 uncited passages and the evidence inherited from history supplied to the detector or rewriter.

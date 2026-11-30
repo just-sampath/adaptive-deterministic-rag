@@ -180,7 +180,7 @@ Queries and readiness checks always address the alias.
 | Initial request | Run `HAPPY_PATH` |
 | Verification enabled and a draft has no letter or digit outside its markers, more than 32 markers, or more than 32 labels in one marker | Skip both judges, record the attempt outcome, keep any earlier partial, and classify `UNCLASSIFIED`. A blank repair still spends the repair |
 | Evaluators both pass | Select `COMPLETE` for final evidence checks. With verification enabled, every marker must be supported at its position and every answered requirement must cite packed evidence |
-| Verification enabled and the completeness judge reports `COMPLETE` with no named requirement or no valid support | Treat it as a provider response error: salvage an earlier verified partial or fail the request |
+| Verification enabled and the completeness judge reports `COMPLETE` with no named requirement or no valid support | Fail the attempt as missing retrieval evidence. It yields no partial and no repair, and the policy picks the next unused strategy |
 | Correctable generation failure and repair unused | Repair once, then reevaluate. Correctable means the answer omitted content the evidence holds, correcting evidence exists, or an otherwise complete answer has unsupported or contradicted claims to remove; never when the evidence lacks a requirement or no material claim is supported |
 | Any other failure | Classify a retry hypothesis and run its next unused strategy |
 | An optional stage times out or its provider fails after the retry | Use its fixed fallback (literal question, sparse-only search, fusion order, or the variants that searched), emit `rag.stage.fallback` and continue. The answer is not marked degraded |
@@ -272,7 +272,9 @@ All recovery variants leave the answer target intact, including when isolation r
 The judges' `passed` flag always follows their status (`SUPPORTED`, `COMPLETE`): the strict output
 schema cannot tie the two fields together, so a disagreeing flag is overridden rather than failing
 the request. A verdict that passes the answer while listing unsupported or contradicted claims, or
-a missing requirement, is treated as a failure of that kind.
+a missing requirement, is treated as a failure of that kind. With verification enabled, a
+`COMPLETE` verdict that names no requirement, has a blank one, or has an answered one without
+packed evidence fails as missing retrieval evidence.
 
 `CONTEXT_ISOLATION` is eligible only when conversation facts exist; it reuses the previous evidence
 and omits those facts. The first unused eligible strategy runs; when none remains, the request

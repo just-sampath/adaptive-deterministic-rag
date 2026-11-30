@@ -35,7 +35,6 @@ from services.evaluation import (
     reciprocal_rank,
 )
 from tests.fakes import FakeTextModel, StalledTextModel, make_chunk
-from utils.errors import ProviderResponseError
 from utils.prompts import (
     ATTRIBUTION_REPAIR_SYSTEM,
     GENERATOR_SYSTEM,
@@ -675,12 +674,15 @@ def _answered(requirement: str, *labels: str) -> RequirementEvaluation:
             "passes",
             id="valid-label",
         ),
-        pytest.param(CompletenessStatus.COMPLETE, (), "malformed", id="no-requirements"),
+        pytest.param(CompletenessStatus.COMPLETE, (), "unverifiable", id="no-requirements"),
         pytest.param(
-            CompletenessStatus.COMPLETE, (_answered("  ", "E1"),), "malformed", id="blank"
+            CompletenessStatus.COMPLETE, (_answered("  ", "E1"),), "unverifiable", id="blank"
         ),
         pytest.param(
-            CompletenessStatus.COMPLETE, (_answered("stop", "E9"),), "malformed", id="no-support"
+            CompletenessStatus.COMPLETE,
+            (_answered("stop", "E9"),),
+            "unverifiable",
+            id="no-support",
         ),
         pytest.param(
             CompletenessStatus.COMPLETE,
@@ -715,12 +717,11 @@ async def test_verified_completeness_needs_a_supported_material_requirement(
         query=QUERY, answer=answer, context=_context(), occurrences=citation_occurrences(answer)
     )
 
-    if outcome == "malformed":
-        with pytest.raises(ProviderResponseError):
-            await evaluate
-        return
     result = await evaluate
     assert result.completeness.passed is (outcome == "passes")
+    if outcome == "unverifiable":
+        # A COMPLETE verdict that can't be checked fails the attempt; it is not a provider error.
+        assert result.completeness.failure_type is CompletenessStatus.MISSING_RETRIEVAL_EVIDENCE
     if outcome == "passes":
         assert result.completeness.requirements[0].supporting_chunks == (CHUNK_ID,)
 
