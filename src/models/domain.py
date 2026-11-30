@@ -628,6 +628,9 @@ class RewriteDecision(StrEnum):
     ACCEPTED = "accepted"
     REJECTED_DRIFT = "rejected_drift"
     REJECTED_ANCHOR = "rejected_anchor"
+    # The rewrite call failed and the literal question was used. Stored only with
+    # telemetry.write_query_intent_fields, like the other values.
+    FAILED = "failed"
 
 
 class ContextualizationTrace(FrozenModel):

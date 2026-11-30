@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 
 import pytest
 
 from models.domain import (
+    Chunk,
     EmbeddingResult,
     EncodedQuery,
     HybridHits,
@@ -32,7 +34,7 @@ from tests.fakes import (
     StalledTextModel,
     make_chunk,
 )
-from utils.errors import ProviderError
+from utils.errors import OperationTimeoutError, ProviderError, TransientProviderError
 from utils.request_context import collect_operations
 from utils.settings import FusionStrategy, RetrievalConfig, SparseConfig
 
@@ -501,7 +503,7 @@ async def test_filter_hydrated_seeds_before_candidate_limit(identity: Identity) 
     assert outcome.metadata_mismatch_count == 1
 
 
-async def test_partially_successful_variants_keep_the_usage_of_returned_embeddings(
+async def test_a_variant_whose_embedding_fails_searches_sparse_only_and_keeps_usage(
     identity: Identity,
 ) -> None:
     returned = asyncio.Event()
@@ -537,14 +539,19 @@ async def test_partially_successful_variants_keep_the_usage_of_returned_embeddin
         hybrid=hybrid, query_recovery=_recovery(model), config=RetrievalConfig()
     )
 
-    with collect_operations() as collector, pytest.raises(ProviderError):
-        await retriever.retrieve(
+    with collect_operations() as collector:
+        outcome = await retriever.retrieve(
             plan=RetrievalPlan(dense_k=5, sparse_k=0, candidate_k=5, recover_queries=True),
             query=_query(),
             identity=identity,
             filters={},
         )
 
+    # The failed embedding fell back, so its variant was still searched, with sparse terms.
+    assert "keywords" in outcome.queries
+    assert [(item.stage, item.reason) for item in collector.take_fallbacks()] == [
+        ("embedding", "failed")
+    ]
     rows = collector.snapshot()
     completed = {row.request_id for row in rows if row.status is OperationStatus.COMPLETED}
     assert completed == {"fake-request", "embedding-1", "embedding-2", "embedding-3"}
@@ -553,3 +560,115 @@ async def test_partially_successful_variants_keep_the_usage_of_returned_embeddin
     total, coverage, _ = collector.summary()
     assert total.total_tokens == 15 + 3 * 2
     assert coverage is UsageCoverage.PARTIAL
+
+
+class _VariantStore(FakeVectorSearch):
+    """Fail the search for one query text with the given error."""
+
+    def __init__(self, fail_text: str, error: Exception) -> None:
+        super().__init__()
+        self._fail_text = fail_text
+        self._error = error
+
+    async def search(
+        self,
+        query: EncodedQuery,
+        identity: Identity,
+        filters: dict[str, str | int | float | bool],
+        *,
+        dense_k: int,
+        sparse_k: int,
+    ) -> HybridHits:
+        if query.text == self._fail_text:
+            raise self._error
+        return await super().search(query, identity, filters, dense_k=dense_k, sparse_k=sparse_k)
+
+
+def _variant_retriever(store: FakeVectorSearch) -> StrategyRetriever:
+    model = FakeTextModel()
+    model.queue(QueryRecoveryOutput, QueryRecoveryOutput(keyword_query="keywords"))
+    return StrategyRetriever(
+        hybrid=_retriever(store, FakeRepository()),
+        query_recovery=_recovery(model),
+        config=RetrievalConfig(),
+    )
+
+
+_RECOVER = RetrievalPlan(dense_k=5, sparse_k=5, candidate_k=5, recover_queries=True)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TransientProviderError("rate limited"), OperationTimeoutError("slow")],
+    ids=["transient", "timeout"],
+)
+async def test_a_variant_that_fails_transiently_is_left_out(
+    identity: Identity, error: Exception
+) -> None:
+    retriever = _variant_retriever(_VariantStore("keywords", error))
+
+    outcome = await retriever.retrieve(plan=_RECOVER, query=_query(), identity=identity, filters={})
+
+    assert outcome.queries == ("canonical", "literal")
+
+
+async def test_a_variant_failing_for_another_reason_fails_the_try(identity: Identity) -> None:
+    retriever = _variant_retriever(_VariantStore("keywords", ProviderError("bad request")))
+
+    with pytest.raises(ProviderError, match="bad request"):
+        await retriever.retrieve(plan=_RECOVER, query=_query(), identity=identity, filters={})
+
+
+class _TimedOutHydration(FakeRepository):
+    """Time out the first MongoDB hydration, so exactly one variant's read fails."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.timed_out = False
+
+    async def hydrate_authorized_chunks(
+        self,
+        chunk_ids: Sequence[str],
+        identity: Identity,
+    ) -> dict[str, Chunk]:
+        if not self.timed_out:
+            self.timed_out = True
+            raise OperationTimeoutError("MongoDB operation timed out")
+        return await super().hydrate_authorized_chunks(chunk_ids, identity)
+
+
+async def test_a_mongodb_timeout_while_hydrating_a_variant_fails_the_try(
+    identity: Identity,
+) -> None:
+    model = FakeTextModel()
+    model.queue(QueryRecoveryOutput, QueryRecoveryOutput(keyword_query="keywords"))
+    retriever = StrategyRetriever(
+        hybrid=_retriever(FakeVectorSearch(), _TimedOutHydration()),
+        query_recovery=_recovery(model),
+        config=RetrievalConfig(),
+    )
+
+    # MongoDB is the authorization source, so its timeout is never a dropped search variant.
+    with collect_operations() as operations, pytest.raises(OperationTimeoutError):
+        await retriever.retrieve(plan=_RECOVER, query=_query(), identity=identity, filters={})
+
+    assert operations.take_fallbacks() == ()
+
+
+async def test_the_try_fails_when_every_variant_failed(identity: Identity) -> None:
+    class _AllFail(FakeVectorSearch):
+        async def search(
+            self,
+            query: EncodedQuery,
+            identity: Identity,
+            filters: dict[str, str | int | float | bool],
+            *,
+            dense_k: int,
+            sparse_k: int,
+        ) -> HybridHits:
+            raise TransientProviderError("Qdrant rate limit reached")
+
+    with pytest.raises(TransientProviderError):
+        await _variant_retriever(_AllFail()).retrieve(
+            plan=_RECOVER, query=_query(), identity=identity, filters={}
+        )

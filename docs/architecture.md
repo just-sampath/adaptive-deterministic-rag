@@ -91,6 +91,18 @@ retryable reads, and retryable writes where the server supports them (a replica 
 cluster, not the standalone in `docker-compose.yml`). The one application retry outside a request
 is the telemetry writer's single replay of a trace batch, described under telemetry below.
 
+Optional stages handle their own failures first. `utils/fallback.py` lists the failures that
+allow a fallback: a `TimeoutError` or a `ProviderError` that survived its retry, never a MongoDB
+error. The rewrite falls back to the literal question, the dense embedding to a sparse-only
+query (the vector manager then sends no dense request, and the sparse request keeps every
+filter), and the rerank to the fusion order. A failed query-recovery model raises
+`QueryRecoveryUnavailableError`, and the handler moves on to the next strategy. A query variant
+whose search times out or fails transiently is caught inside its `run_all` child, so the other
+variants keep running; the try fails only if every variant failed. Only the vector search is
+caught: a MongoDB failure or timeout while hydrating a variant's hits fails the whole try. Each fallback is logged by
+type, collected on the request's `OperationCollector`, and emitted by the handler as
+`rag.stage.fallback`. Follow-up detection keeps its own fail-open path.
+
 When the attempt deadline expires, or a stage raises `TimeoutError` or `InfrastructureError`, the
 best verified answer found so far goes through final evidence checks before it can be returned as
 `VERIFIED_PARTIAL` with `metadata.degraded = true`.
@@ -171,6 +183,8 @@ Queries and readiness checks always address the alias.
 | Verification enabled and the completeness judge reports `COMPLETE` with no named requirement or no valid support | Treat it as a provider response error: salvage an earlier verified partial or fail the request |
 | Correctable generation failure and repair unused | Repair once, then reevaluate. Correctable means the answer omitted content the evidence holds, correcting evidence exists, or an otherwise complete answer has unsupported or contradicted claims to remove; never when the evidence lacks a requirement or no material claim is supported |
 | Any other failure | Classify a retry hypothesis and run its next unused strategy |
+| An optional stage times out or its provider fails after the retry | Use its fixed fallback (literal question, sparse-only search, fusion order, or the variants that searched), emit `rag.stage.fallback` and continue. The answer is not marked degraded |
+| The query-recovery model fails | Count `QUERY_RECOVERY` as tried, with no attempt record, and run the next unused strategy for the same hypothesis |
 | Budget spent and a verified partial answer exists | Select the best partial for final evidence checks |
 | No answer with verified support | Return `INSUFFICIENT_EVIDENCE` |
 | Attempt deadline or stage failure after a verified partial | Select the best partial for final evidence checks and mark it degraded |
@@ -183,7 +197,8 @@ Query understanding is optional (`contextualization.enabled`). With conversation
 configured `FollowupDetector` (`model`, `heuristic`, or `always`) returns a follow-up probability and
 one relevance score per earlier message. If the detector times out or its provider fails, the
 request fails open and is treated as a follow-up. Below `followup_threshold` the literal question
-is used. Otherwise the rewrite model sees only the messages scored at or above `message_threshold`,
+is used. If the rewrite itself times out or its provider fails, the literal question is used as
+for a rejected rewrite, and `rewrite_decision` records `failed`. Otherwise the rewrite model sees only the messages scored at or above `message_threshold`,
 plus the last `min_recent_messages` when they fit. Both stages count the exact chronological
 `role: content` strings against `max_context_characters`. A single oversized newest message
 contributes a suffix after its role prefix. The current question, JSON syntax and fixed prompt
@@ -350,8 +365,8 @@ excluded from the configuration fingerprint because Pydantic serializes `SecretS
 masked data.
 
 `ContextualizationTrace.proposed_drift_score` measures the contextualizer's proposal before any
-fallback. `rewrite_decision` records `empty`, `unchanged`, `accepted`, `rejected_anchor` or
-`rejected_drift`. Both fields are optional when reading traces. With
+fallback. `rewrite_decision` records `empty`, `unchanged`, `accepted`, `rejected_anchor`,
+`rejected_drift` or `failed`. Both fields are optional when reading traces. With
 `telemetry.write_query_intent_fields` disabled, new MongoDB rows keep the legacy nested keys and
 pending traces expose no decision or score. Enable writes only after upgrading all trace readers.
 Existing enriched rows require compatible readers until those rows expire.

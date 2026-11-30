@@ -141,6 +141,35 @@ async def test_manager_skips_empty_sparse_vectors_and_zero_budgets() -> None:
     await client.close()
 
 
+async def test_sparse_only_search_after_an_embedding_fallback_keeps_every_filter() -> None:
+    client = AsyncQdrantClient(location=":memory:")
+    spec = _spec()
+    await _initializer(client, spec)._ensure_qdrant()
+    await client.upsert(
+        spec.physical_collection,
+        points=[
+            _point(_FIRST, roles=["reader"]),
+            _point("00000000-0000-0000-0000-000000000002", roles=["administrator"]),
+            _point("00000000-0000-0000-0000-000000000003", roles=["reader"], tenant_id="tenant-b"),
+        ],
+        wait=True,
+    )
+    sparse_only = EncodedQuery(
+        text="supported evidence",
+        dense=(),
+        sparse=_ENCODER.encode_query("supported evidence"),
+    )
+
+    hits = await _manager(client, spec).search(
+        sparse_only, _identity(), {"confidence": 1.5}, dense_k=10, sparse_k=10
+    )
+
+    # No dense request is sent, and the other tenant's and role's points stay out.
+    assert hits.dense == ()
+    assert [item.chunk_id for item in hits.sparse] == [_FIRST]
+    await client.close()
+
+
 async def test_search_requests_identifiers_and_scores_without_payload_or_vectors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

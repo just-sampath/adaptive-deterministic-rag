@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pydantic import BaseModel
 
 from models.domain import (
+    EncodedQuery,
+    HybridHits,
     Identity,
     ModelCallTrace,
     ModelResult,
@@ -22,10 +24,20 @@ from models.domain import (
 from services.contracts import DocumentReader, QueryEncoder, TextModel, VectorSearch
 from services.understanding import query_drift_score
 from utils.concurrency import run_all
+from utils.errors import ProviderError, TransientProviderError
+from utils.fallback import FALLBACK_ERRORS, record_fallback
 from utils.prompts import QUERY_RECOVERY_SYSTEM, query_recovery_user_prompt
 from utils.request_context import observed_call, stage_timeout
 from utils.retry import NO_RETRY, retry_transient
 from utils.settings import FusionStrategy, RetrievalConfig, RetryConfig
+
+
+class QueryRecoveryUnavailableError(ProviderError):
+    """The query-recovery model failed, so the strategy can't build its variants.
+
+    The handler counts the strategy as spent and moves on; it is a ProviderError so that, if it
+    ever escaped, it would still answer 503.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +45,15 @@ class QueryVariants:
     values: tuple[str, ...]
     usage: ModelUsage
     model_calls: tuple[ModelCallTrace, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SearchedQuery:
+    """One query's encoding and raw vector hits, before fusion and MongoDB hydration."""
+
+    text: str
+    encoded: EncodedQuery
+    hits: HybridHits
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +169,19 @@ class HybridRetriever:
         filters: dict[str, str | int | float | bool],
         plan: RetrievalPlan,
     ) -> RetrievalOutcome:
+        searched = await self.search(query=query, identity=identity, filters=filters, plan=plan)
+        return await self.hydrate(searched, identity=identity, filters=filters, plan=plan)
+
+    async def search(
+        self,
+        *,
+        query: str,
+        identity: Identity,
+        filters: dict[str, str | int | float | bool],
+        plan: RetrievalPlan,
+    ) -> SearchedQuery:
+        """Encode the query and run its dense and sparse vector searches."""
+
         encoded = await self._encoder.encode(query)
         async with stage_timeout(self._retrieval_timeout_seconds):
             # Qdrant search is not a model call, so its tries have no operation rows.
@@ -162,6 +196,20 @@ class HybridRetriever:
                 ),
                 policy=self._retry,
             )
+        return SearchedQuery(text=query, encoded=encoded, hits=hits)
+
+    async def hydrate(
+        self,
+        searched: SearchedQuery,
+        *,
+        identity: Identity,
+        filters: dict[str, str | int | float | bool],
+        plan: RetrievalPlan,
+    ) -> RetrievalOutcome:
+        """Fuse the vector hits, then keep only the chunks MongoDB authorizes for this caller."""
+
+        hits = searched.hits
+        encoded = searched.encoded
         fused = fuse_results(
             hits.dense,
             hits.sparse,
@@ -189,7 +237,7 @@ class HybridRetriever:
             for rank, item in enumerate(authorized[: plan.candidate_k], start=1)
         )
         return RetrievalOutcome(
-            queries=(query,),
+            queries=(searched.text,),
             ranked_chunks=ranked,
             dense_result_count=len(hits.dense),
             sparse_result_count=len(hits.sparse),
@@ -232,26 +280,52 @@ class StrategyRetriever:
                 plan=plan,
             )
 
-        variants = await self._query_recovery.build(query)
+        try:
+            variants = await self._query_recovery.build(query)
+        except FALLBACK_ERRORS as error:
+            record_fallback("query_recovery", error)
+            raise QueryRecoveryUnavailableError("Query recovery failed") from error
         semaphore = asyncio.Semaphore(self._config.query_variant_concurrency)
+        failures: list[TimeoutError | TransientProviderError] = []
 
-        async def retrieve_variant(value: str) -> RetrievalOutcome:
+        async def retrieve_variant(value: str) -> RetrievalOutcome | None:
             async with semaphore:
-                return await self._hybrid.retrieve(
-                    query=value,
-                    identity=identity,
-                    filters=filters,
-                    plan=plan,
+                try:
+                    searched = await self._hybrid.search(
+                        query=value,
+                        identity=identity,
+                        filters=filters,
+                        plan=plan,
+                    )
+                except (TimeoutError, TransientProviderError) as error:
+                    # Caught inside the child so run_all doesn't cancel the other variants.
+                    # Only the vector search can drop a variant; any other error fails the try.
+                    failures.append(error)
+                    return None
+                # Hydration stays outside the catch: MongoDB is the authorization source, so a
+                # store failure or timeout here fails the whole try instead of dropping a variant.
+                return await self._hybrid.hydrate(
+                    searched, identity=identity, filters=filters, plan=plan
                 )
 
-        outcomes = await run_all(retrieve_variant(value) for value in variants.values)
+        results = await run_all(retrieve_variant(value) for value in variants.values)
+        searched = [
+            (value, outcome)
+            for value, outcome in zip(variants.values, results, strict=True)
+            if outcome is not None
+        ]
+        if not searched:
+            raise failures[0]
+        for failure in failures:
+            record_fallback("query_variant", failure)
+        outcomes = [outcome for _, outcome in searched]
         merged = merge_query_outcomes(
             outcomes,
             rrf_k=self._config.rrf_k,
             limit=plan.candidate_k,
         )
         return RetrievalOutcome(
-            queries=variants.values,
+            queries=tuple(value for value, _ in searched),
             ranked_chunks=merged,
             dense_result_count=sum(item.dense_result_count for item in outcomes),
             sparse_result_count=sum(item.sparse_result_count for item in outcomes),

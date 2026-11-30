@@ -120,6 +120,12 @@ There is no separate build step. `docker compose up --build` builds and runs the
   application retries for MongoDB inside a request: PyMongo keeps its default retryable reads and
   writes. The telemetry writer's single replay of a trace batch is the one retry outside this
   helper.
+- **Optional stages fall back; required stages fail closed.** The rewrite, the query embedding,
+  the rerank, the query-recovery model and one query variant's search use fixed fallbacks after a
+  timeout or a provider failure their retry didn't clear, through `utils/fallback.py`, and each
+  is reported as `rag.stage.fallback`. MongoDB, the other searches, generation and the judges
+  have none. A fallback never drops a filter, skips the MongoDB recheck or skips a judge, model
+  output never chooses one, and it doesn't set `metadata.degraded`.
 - **Keep ports narrow.** Add the smallest `Protocol` only when an existing one can't do the job, and
   follow the safe extension checklist in `docs/architecture.md`.
 - **Encoder or vector-layout changes** get a new fingerprint and a new physical collection. Reindex,

@@ -24,6 +24,7 @@ from models.domain import (
 from services.contracts import FollowupDetector, TextModel
 from services.query_anchors import preserves_explicit_anchors
 from utils.errors import InfrastructureError
+from utils.fallback import FALLBACK_ERRORS, record_fallback
 from utils.prompts import CONTEXTUALIZER_SYSTEM, contextualization_user_prompt, history_line
 from utils.request_context import observed_call, stage_timeout
 from utils.retry import NO_RETRY, retry_transient
@@ -251,7 +252,13 @@ class QueryUnderstandingService:
         trace = trace.model_copy(update={"selected_messages": len(selected)})
         if not selected:
             return _literal(question, trace, detection.usage, detection_calls)
-        rewrite = await self._rewrite(question, selected)
+        try:
+            rewrite = await self._rewrite(question, selected)
+        except FALLBACK_ERRORS as error:
+            # The rewrite is optional: answer the question as asked, as for a rejected rewrite.
+            record_fallback("contextualization", error)
+            trace = trace.model_copy(update={"rewrite_decision": RewriteDecision.FAILED})
+            return _literal(question, trace, detection.usage, detection_calls)
         return await asyncio.to_thread(
             _rewritten,
             question,

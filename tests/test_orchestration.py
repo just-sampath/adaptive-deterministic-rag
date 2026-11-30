@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from handlers.policy import DecisionPolicy
 from handlers.search import SearchHandler
@@ -23,6 +24,7 @@ from models.domain import (
     ContextualizationOutput,
     ContextualizationTrace,
     ConversationMessage,
+    EmbeddingResult,
     EncodedQuery,
     EvidenceRef,
     FaithfulnessEvaluation,
@@ -31,6 +33,7 @@ from models.domain import (
     GenerationDraft,
     HybridHits,
     Identity,
+    ModelResult,
     ModelUsage,
     QueryRecoveryOutput,
     QueryRequest,
@@ -336,6 +339,7 @@ def build_orchestrator(
     telemetry: TelemetryService | None = None,
     policy: PolicyConfig | None = None,
     retry: RetryConfig = NO_RETRY,
+    embeddings: FakeEmbeddings | None = None,
 ) -> SearchHandler:
     retrieval = RetrievalConfig(
         happy_dense_k=4,
@@ -356,7 +360,7 @@ def build_orchestrator(
     # Most cases here queue unattributed verdicts; verified answers are opted into per test.
     policy = policy or PolicyConfig(verify_answers=False)
     encoder = HybridQueryEncoder(
-        dense=FakeEmbeddings(),
+        dense=embeddings if embeddings is not None else FakeEmbeddings(),
         sparse=Bm25SparseEncoder(SparseConfig()),
         cache=EmbeddingCache(0, retry=retry),
         embedding_timeout_seconds=STAGE_SECONDS,
@@ -2282,3 +2286,247 @@ async def test_malformed_complete_verdict_salvages_an_earlier_verified_partial(
     assert trace.error_code == "ProviderResponseError"
     assert trace.attempted_strategies == (HAPPY, RECOVERY)
     assert trace.final_source_ids == (CHUNK_ID,)
+
+
+class _FailsFor(FakeTextModel):
+    """Fail every call for one output type with a transient error; answer others from the queue."""
+
+    def __init__(self, failing: type[BaseModel]) -> None:
+        super().__init__()
+        self._failing = failing
+
+    async def complete[SchemaT: BaseModel](
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        output_type: type[SchemaT],
+        max_output_tokens: int,
+    ) -> ModelResult[SchemaT]:
+        if output_type is self._failing:
+            self.calls.append(output_type)
+            raise TransientProviderError("busy")
+        return await super().complete(
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            output_type=output_type,
+            max_output_tokens=max_output_tokens,
+        )
+
+
+class _FailingReranker(FakeReranker):
+    async def rerank(
+        self, query: str, chunks: Sequence[RankedChunk], top_n: int
+    ) -> list[RankedChunk]:
+        raise TransientProviderError("Cohere rate limit reached")
+
+
+class _FailingEmbeddings(FakeEmbeddings):
+    async def embed_query(self, text: str) -> EmbeddingResult:
+        raise TransientProviderError("embeddings unavailable")
+
+
+class _RecordingStore(FakeVectorSearch):
+    """Keep what each search received, and fail the searches for one query text."""
+
+    def __init__(self, *, fail_text: str | None = None) -> None:
+        super().__init__()
+        self.sparse_hits = [SearchHit(chunk_id=CHUNK_ID, score=1, rank=1)]
+        self.received: list[tuple[str, Identity, dict[str, str | int | float | bool]]] = []
+        self._fail_text = fail_text
+
+    async def search(
+        self,
+        query: EncodedQuery,
+        identity: Identity,
+        filters: dict[str, str | int | float | bool],
+        *,
+        dense_k: int,
+        sparse_k: int,
+    ) -> HybridHits:
+        self.received.append((query.text, identity, dict(filters)))
+        if query.text == self._fail_text:
+            raise TransientProviderError("Qdrant rate limit reached")
+        return await super().search(query, identity, filters, dense_k=dense_k, sparse_k=sparse_k)
+
+
+def _no_material_claims() -> FaithfulnessEvaluation:
+    return FaithfulnessEvaluation(
+        passed=False, failure_type=FaithfulnessStatus.NO_SUPPORTED_MATERIAL_CLAIMS, confidence=1
+    )
+
+
+def _queue_drift_then_complete(model: FakeTextModel) -> None:
+    """The first try finds nothing material (query drift); the next try answers."""
+
+    model.queue(
+        GenerationDraft,
+        GenerationDraft(answer="Nothing to say."),
+        GenerationDraft(answer="Advantages [E1]."),
+    )
+    model.queue(FaithfulnessEvaluation, _no_material_claims(), _supported())
+    model.queue(CompletenessEvaluation, _partial_evaluation(), _complete_evaluation())
+
+
+async def test_a_failed_rerank_answers_from_the_fusion_order(identity: Identity) -> None:
+    repository = FakeRepository((make_chunk(CHUNK_ID),))
+    model = FakeTextModel()
+    queue_complete_answer(model, "Advantages [E1].")
+    telemetry = _RecordingTelemetry(repository)
+    orchestrator = build_orchestrator(
+        model=model,
+        repository=repository,
+        vector_store=hit_store(),
+        reranker=_FailingReranker(),
+        telemetry=telemetry,
+    )
+
+    response = await orchestrator.query(identity, QueryRequest(message="Explain the feature"))
+
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.degraded is False
+    assert telemetry.named("rag.stage.fallback") == [
+        {"stage": "rerank", "reason": "transient", "strategy": HAPPY.value}
+    ]
+    (attempt,) = repository.traces[response.request_id].attempts
+    assert attempt.candidates[0].reranker_score is None
+    assert attempt.packed_chunk_ids == (CHUNK_ID,)
+
+
+async def test_a_failed_embedding_searches_sparse_only_with_the_same_filters(
+    identity: Identity,
+) -> None:
+    chunk = make_chunk(CHUNK_ID).model_copy(update={"metadata": {"lang": "en"}})
+    repository = FakeRepository((chunk,))
+    model = FakeTextModel()
+    queue_complete_answer(model, "Advantages [E1].")
+    store = _RecordingStore()
+    telemetry = _RecordingTelemetry(repository)
+    orchestrator = build_orchestrator(
+        model=model,
+        repository=repository,
+        vector_store=store,
+        embeddings=_FailingEmbeddings(),
+        telemetry=telemetry,
+    )
+
+    response = await orchestrator.query(
+        identity, QueryRequest(message="Explain the feature", filters={"lang": "en"})
+    )
+
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.degraded is False
+    assert store.last_query is not None and store.last_query.dense == ()
+    assert store.last_query.sparse.indices
+    # The sparse-only search carries the caller's identity and filters; the vector manager adds
+    # the tenant, role and active conditions from them (see the Qdrant manager tests).
+    assert store.received == [("Explain the feature", identity, {"lang": "en"})]
+    assert telemetry.named("rag.stage.fallback") == [
+        {"stage": "embedding", "reason": "transient", "strategy": HAPPY.value}
+    ]
+
+
+async def test_a_failed_rewrite_answers_the_literal_question(identity: Identity) -> None:
+    repository = FakeRepository((make_chunk(CHUNK_ID),))
+    key = (identity.tenant_id, identity.user_id, "conversation-1")
+    # History is read in authorized user and assistant pairs.
+    repository.messages[key].extend(
+        [
+            ConversationMessage(role="user", content="Which two processes are documented?"),
+            ConversationMessage(
+                role="assistant",
+                content="Discovery comes first and migration comes second.",
+                evidence_refs=(EvidenceRef.from_chunk(repository.chunks[CHUNK_ID]),),
+            ),
+        ]
+    )
+    model = _FailsFor(ContextualizationOutput)
+    queue_complete_answer(model, "Advantages [E1].")
+    store = hit_store()
+    telemetry = _RecordingTelemetry(repository)
+    orchestrator = build_orchestrator(
+        model=model,
+        repository=repository,
+        vector_store=store,
+        detector=FakeFollowupDetector(probability=1),
+        telemetry=telemetry,
+    )
+
+    response = await orchestrator.query(
+        identity,
+        QueryRequest(message="What about the second one?", conversation_id="conversation-1"),
+    )
+
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.degraded is False
+    assert store.last_query is not None and store.last_query.text == "What about the second one?"
+    assert telemetry.named("rag.stage.fallback") == [
+        {"stage": "contextualization", "reason": "transient", "strategy": None}
+    ]
+
+
+async def test_a_failed_query_recovery_moves_on_to_the_next_strategy(identity: Identity) -> None:
+    repository = FakeRepository((make_chunk(CHUNK_ID),))
+    model = _FailsFor(QueryRecoveryOutput)
+    _queue_drift_then_complete(model)
+    telemetry = _RecordingTelemetry(repository)
+    orchestrator = build_orchestrator(
+        model=model, repository=repository, vector_store=hit_store(), telemetry=telemetry
+    )
+
+    response = await orchestrator.query(identity, QueryRequest(message="Explain the feature"))
+
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.degraded is False
+    trace = repository.traces[response.request_id]
+    # Query drift chose recovery first; it counts as tried, and recall expansion answered.
+    assert trace.attempted_strategies == (HAPPY, RECOVERY, RECALL)
+    assert [attempt.strategy for attempt in trace.attempts] == [HAPPY, RECALL]
+    assert telemetry.named("rag.stage.fallback") == [
+        {"stage": "query_recovery", "reason": "transient", "strategy": RECOVERY.value}
+    ]
+
+
+async def test_a_failed_query_recovery_with_no_strategy_left_abstains(identity: Identity) -> None:
+    repository = FakeRepository()
+    orchestrator = build_orchestrator(
+        model=_FailsFor(QueryRecoveryOutput),
+        repository=repository,
+        vector_store=FakeVectorSearch(),
+    )
+
+    response = await orchestrator.query(identity, QueryRequest(message="Unknown fact"))
+
+    # Low recall tried recall expansion, then recovery; with recovery spent, nothing is left.
+    assert response.status is ResultStatus.INSUFFICIENT_EVIDENCE
+    trace = repository.traces[response.request_id]
+    assert trace.attempted_strategies == (HAPPY, RECALL, RECOVERY)
+    assert [attempt.strategy for attempt in trace.attempts] == [HAPPY, RECALL]
+
+
+async def test_a_failed_query_variant_merges_the_variants_that_searched(
+    identity: Identity,
+) -> None:
+    repository = FakeRepository((make_chunk(CHUNK_ID),))
+    model = FakeTextModel()
+    model.queue(QueryRecoveryOutput, QueryRecoveryOutput(keyword_query="keywords"))
+    _queue_drift_then_complete(model)
+    store = _RecordingStore(fail_text="keywords")
+    telemetry = _RecordingTelemetry(repository)
+    orchestrator = build_orchestrator(
+        model=model, repository=repository, vector_store=store, telemetry=telemetry
+    )
+
+    response = await orchestrator.query(identity, QueryRequest(message="Explain the feature"))
+
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.degraded is False
+    trace = repository.traces[response.request_id]
+    assert [attempt.strategy for attempt in trace.attempts] == [HAPPY, RECOVERY]
+    # Only the variant that searched is listed (stored as a redacted observation).
+    assert len(trace.attempts[1].retrieval_queries) == 1
+    assert telemetry.named("rag.stage.fallback") == [
+        {"stage": "query_variant", "reason": "transient", "strategy": RECOVERY.value}
+    ]

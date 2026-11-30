@@ -10,6 +10,7 @@ from functools import cache
 
 from models.domain import Chunk, Identity, PackedContext, RankedChunk
 from services.contracts import DocumentReader, PassageTokenCounter, Reranker
+from utils.fallback import FALLBACK_ERRORS, record_fallback
 from utils.request_context import observed_call, stage_timeout
 from utils.retry import NO_RETRY, retry_transient
 from utils.settings import ContextConfig, RetryConfig
@@ -241,9 +242,18 @@ class ContextBuilder:
         identity: Identity,
         filters: Mapping[str, str | int | float | bool] | None = None,
     ) -> ContextOutcome:
-        async with stage_timeout(self._reranking_timeout_seconds):
-            reranked = (
-                await retry_transient(
+        reranked = await self._rerank(query, candidates) if candidates else []
+        seeds = reranked[: self._generation_k]
+        completed = await self._completer.complete(seeds, identity, filters=filters)
+        return ContextOutcome(
+            reranked_chunks=tuple(reranked),
+            packed_context=await asyncio.to_thread(self._packer.pack, completed),
+        )
+
+    async def _rerank(self, query: str, candidates: Sequence[RankedChunk]) -> list[RankedChunk]:
+        try:
+            async with stage_timeout(self._reranking_timeout_seconds):
+                return await retry_transient(
                     "rerank",
                     lambda retry: observed_call(
                         "rerank",
@@ -253,15 +263,11 @@ class ContextBuilder:
                     ),
                     policy=self._retry,
                 )
-                if candidates
-                else []
-            )
-        seeds = reranked[: self._generation_k]
-        completed = await self._completer.complete(seeds, identity, filters=filters)
-        return ContextOutcome(
-            reranked_chunks=tuple(reranked),
-            packed_context=await asyncio.to_thread(self._packer.pack, completed),
-        )
+        except FALLBACK_ERRORS as error:
+            # Reranking is optional: keep the fusion order, so the seeds are the first
+            # generation_k candidates and carry no reranker score.
+            record_fallback("rerank", error)
+            return list(candidates)
 
 
 def _body(text: str) -> str:

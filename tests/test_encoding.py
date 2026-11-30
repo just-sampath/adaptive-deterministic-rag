@@ -128,11 +128,12 @@ async def test_leader_timeout_does_not_fail_a_waiter_that_still_has_budget() -> 
     await asyncio.sleep(0)
     waiter = asyncio.create_task(waiter_encoder.encode("query"))
 
-    with pytest.raises(TimeoutError):
-        await leader
+    # The leader's own stage ran out, so it searches with sparse terms alone.
+    fallen_back = await leader
     provider.release.set()
     encoded = await waiter
 
+    assert fallen_back.dense == ()
     assert provider.calls == 2
     assert [call.operation for call in encoded.model_calls] == ["embedding"]
 
@@ -234,7 +235,7 @@ def test_hybrid_encoder_composes_fingerprint_and_exposes_sparse_requirements() -
     assert encoder.requires_idf_modifier is True
 
 
-async def test_embedding_stage_is_bounded_by_its_timeout() -> None:
+async def test_an_embedding_timeout_falls_back_to_a_sparse_only_query() -> None:
     encoder = HybridQueryEncoder(
         dense=HangingEmbeddings(),
         sparse=_sparse(),
@@ -242,8 +243,15 @@ async def test_embedding_stage_is_bounded_by_its_timeout() -> None:
         embedding_timeout_seconds=0.01,
     )
 
-    with pytest.raises(TimeoutError):
-        await encoder.encode("query")
+    with collect_operations() as collector:
+        encoded = await encoder.encode("supported evidence")
+
+    assert encoded.dense == ()
+    assert encoded.sparse.indices
+    assert encoded.model_calls == ()
+    assert [(item.stage, item.reason) for item in collector.take_fallbacks()] == [
+        ("embedding", "timeout")
+    ]
 
 
 class _EmbeddingsApi:

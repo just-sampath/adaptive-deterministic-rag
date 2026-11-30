@@ -20,6 +20,8 @@ and terminal states.
 - Four finite search tries: happy path, recall expansion, query recovery, and context isolation.
 - One generation repair at most, then `COMPLETE`, `VERIFIED_PARTIAL`, or
   `INSUFFICIENT_EVIDENCE`.
+- One retry for a transient provider failure, and fixed fallbacks when the rewrite, query
+  embedding, rerank or query-recovery model fails.
 - Request events and detailed RAG traces stored centrally in MongoDB.
 - No production ingestion, document-mutation, or vector-write API.
 
@@ -427,6 +429,15 @@ fit and a Qdrant rate limit. `GET /health/ready` reports a failed or timed-out d
 Partial answers end with a verification disclosure that lists the unanswered requirements.
 `metadata.degraded` is true when a stage timeout or infrastructure failure was salvaged into a
 verified partial answer.
+
+Optional stages fall back instead of failing the request when they time out or their provider
+fails after its retry. A failed rewrite answers the literal question, a failed query embedding
+searches with the sparse terms alone, and a failed rerank keeps the fusion order. When the
+query-recovery model fails, that strategy counts as tried and the next one runs. A query variant
+whose search times out or fails transiently is left out of the merge, unless every variant
+failed. MongoDB, the other searches, generation and the judges have no fallback. A fallback
+doesn't set `metadata.degraded`. Each one emits a `rag.stage.fallback` event with the stage,
+the reason (`timeout`, `transient` or `failed`) and the strategy.
 
 ## Startup and observability
 

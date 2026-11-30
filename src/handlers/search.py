@@ -36,6 +36,7 @@ from models.domain import (
     ResultStatus,
     RetrievalStrategy,
     RetryDecision,
+    RetryHypothesis,
     Source,
     VerifiedAnswer,
 )
@@ -55,7 +56,11 @@ from services.evaluation import (
     OnlineEvaluator,
 )
 from services.history import authorized_history, evidence_withdrawal_reason
-from services.retrieval import RetrievalOutcome, StrategyRetriever
+from services.retrieval import (
+    QueryRecoveryUnavailableError,
+    RetrievalOutcome,
+    StrategyRetriever,
+)
 from services.telemetry import TelemetryService
 from services.understanding import QueryUnderstandingService
 from utils.errors import InfrastructureError, RequestDeadlineExceededError
@@ -176,6 +181,8 @@ class SearchHandler:
                 record.error_code = _error_code(exc)
                 raise
             finally:
+                # A stage that fell back before a later failure is still reported.
+                self._report_fallbacks(record.request_id, identity)
                 await self._save_trace(record, started)
 
     async def _run(self, record: _RequestRecord, request: QueryRequest, start: float) -> _Outcome:
@@ -268,6 +275,7 @@ class SearchHandler:
     async def _attempt(self, record: _RequestRecord, request: QueryRequest) -> TerminalResult:
         history, record.history_refs = await self._history(record.identity, request)
         understood = await self._query_understanding.understand(request.message, history)
+        self._report_fallbacks(record.request_id, record.identity)
         record.contextualization = understood.trace
         record.canonical_observation = self._telemetry.observe_text(
             understood.query.canonical_question
@@ -357,7 +365,19 @@ class SearchHandler:
             if plan.reuse_previous_context and previous is not None:
                 evidence, reused = previous, True
             else:
-                evidence, reused = await self._retrieve(state, plan, request), False
+                try:
+                    evidence, reused = await self._retrieve(state, plan, request), False
+                except QueryRecoveryUnavailableError:
+                    # Its model failed, so the strategy is spent without an attempt record,
+                    # and the ladder moves on under the hypothesis that chose it.
+                    self._report_fallbacks(state.request_id, state.identity)
+                    skipped_to = self._decision.next_after_unavailable(
+                        state, _last_hypothesis(state)
+                    )
+                    if skipped_to is None:
+                        return self._finalize(state)
+                    strategy = skipped_to
+                    continue
             previous = evidence
             outcome = await self._run_attempt(state, plan, evidence, reused=reused, started=started)
             if isinstance(outcome, TerminalResult):
@@ -393,6 +413,7 @@ class SearchHandler:
             identity=state.identity,
             filters=request.filters,
         )
+        self._report_fallbacks(state.request_id, state.identity)
         refs = {
             label: EvidenceRef.from_chunk(chunk)
             for label, chunk in context.packed_context.evidence_by_label().items()
@@ -744,6 +765,21 @@ class SearchHandler:
             ),
         )
 
+    def _report_fallbacks(self, request_id: str, identity: Identity) -> None:
+        collector = current_operations()
+        assert collector is not None
+        for fallback in collector.take_fallbacks():
+            self._emit(
+                request_id,
+                identity,
+                "rag.stage.fallback",
+                attributes={
+                    "stage": fallback.stage,
+                    "reason": fallback.reason,
+                    "strategy": fallback.strategy.value if fallback.strategy else None,
+                },
+            )
+
     def _emit(
         self,
         request_id: str,
@@ -797,6 +833,15 @@ def _elapsed_ms(started: float) -> float:
 
 def _conversation_facts(state: RagState, plan: StrategyPlan) -> tuple[str, ...]:
     return () if plan.isolate_conversation else state.query.relevant_conversation_context
+
+
+def _last_hypothesis(state: RagState) -> RetryHypothesis:
+    """The hypothesis behind the current strategy: the decision of the last recorded attempt."""
+
+    for attempt in reversed(state.attempts):
+        if attempt.decision is not None:
+            return attempt.decision.hypothesis
+    return RetryHypothesis.UNCLASSIFIED
 
 
 def _abstain(question: str, strategy: RetrievalStrategy | None, repaired: bool) -> TerminalResult:

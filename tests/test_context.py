@@ -10,6 +10,7 @@ import pytest
 from models.domain import Chunk, Identity, RankedChunk
 from services.context import ContextBuilder, ContextPacker, StructuralCompleter, utf8_byte_count
 from tests.fakes import FakeRepository, FakeReranker, make_chunk
+from utils.request_context import collect_operations
 from utils.settings import ContextConfig
 
 HEADER = "Document: Guide\nSection: Test\nVersion: 1\n\n"
@@ -241,7 +242,7 @@ async def test_forward_reference_is_only_detected_in_the_last_500_characters(
     assert {item.chunk.id for item in completed if item.is_neighbor} == expected_ids
 
 
-async def test_reranking_is_bounded_by_its_stage_budget(identity: Identity) -> None:
+async def test_a_rerank_timeout_keeps_the_fusion_order(identity: Identity) -> None:
     builder = ContextBuilder(
         reranker=_StalledReranker(),
         completer=_completer(_Neighbors()),
@@ -250,12 +251,17 @@ async def test_reranking_is_bounded_by_its_stage_budget(identity: Identity) -> N
         reranking_timeout_seconds=0.01,
     )
 
-    with pytest.raises(TimeoutError):
-        await builder.build(
-            query="question",
-            candidates=[_ranked(_chunk("seed"))],
-            identity=identity,
-        )
+    candidates = [_ranked(_chunk("first"), 1), _ranked(_chunk("second"), 2)]
+
+    with collect_operations() as collector:
+        outcome = await builder.build(query="question", candidates=candidates, identity=identity)
+
+    # The candidates come back unchanged, in fusion order, and the first one seeds the context.
+    assert outcome.reranked_chunks == tuple(candidates)
+    assert [item.chunk.id for item in outcome.packed_context.chunks] == ["first"]
+    assert [(item.stage, item.reason) for item in collector.take_fallbacks()] == [
+        ("rerank", "timeout")
+    ]
 
 
 async def test_short_chunk_requests_both_neighbours_without_signals(identity: Identity) -> None:

@@ -11,6 +11,7 @@ from dataclasses import replace
 from models.domain import EmbeddingResult, EncodedQuery, ModelCallTrace, ModelUsage
 from services.contracts import EmbeddingProvider, SparseEncoder
 from utils.errors import TransientProviderError
+from utils.fallback import FALLBACK_ERRORS, record_fallback
 from utils.request_context import observed_call, operation, stage_timeout
 from utils.retry import NO_RETRY, retry_transient
 from utils.settings import RetryConfig
@@ -131,12 +132,18 @@ class HybridQueryEncoder:
         return self._sparse.requires_idf_modifier
 
     async def encode(self, text: str) -> EncodedQuery:
-        async with stage_timeout(self._embedding_timeout_seconds):
-            embedding = await self._cache.get_or_create(text, self._dense)
+        sparse = self._sparse.encode_query(text)
+        try:
+            async with stage_timeout(self._embedding_timeout_seconds):
+                embedding = await self._cache.get_or_create(text, self._dense)
+        except FALLBACK_ERRORS as error:
+            # Dense search is optional: an empty dense vector searches with the sparse terms alone.
+            record_fallback("embedding", error)
+            return EncodedQuery(text=text, dense=(), sparse=sparse)
         return EncodedQuery(
             text=text,
             dense=tuple(embedding.vector),
-            sparse=self._sparse.encode_query(text),
+            sparse=sparse,
             usage=embedding.usage,
             model_calls=() if embedding.cached else (_embedding_call(embedding),),
         )

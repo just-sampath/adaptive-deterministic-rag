@@ -93,17 +93,34 @@ class _Slot:
     received: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class StageFallback:
+    """An optional stage that failed and was replaced by its fixed fallback."""
+
+    stage: str
+    reason: str
+    strategy: RetrievalStrategy | None
+
+
 class OperationCollector:
     """A single request owns its slots. Parallel children update only their reserved slot."""
 
     def __init__(self) -> None:
         self.slots: list[_Slot] = []
+        self.fallbacks: list[StageFallback] = []
         self.strategy: RetrievalStrategy | None = None
         self.strategy_try: int | None = None
         self.repair_ordinal = 0
 
     def snapshot(self) -> tuple[ProviderOperation, ...]:
         return tuple(slot.row for slot in self.slots)
+
+    def take_fallbacks(self) -> tuple[StageFallback, ...]:
+        """Return the fallbacks recorded since the last call, so each is reported once."""
+
+        taken = tuple(self.fallbacks)
+        self.fallbacks.clear()
+        return taken
 
     def summary(self) -> tuple[ModelUsage, UsageCoverage, tuple[ModelCallTrace, ...]]:
         total = ModelUsage()

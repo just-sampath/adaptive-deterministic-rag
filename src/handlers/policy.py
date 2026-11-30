@@ -134,6 +134,17 @@ class DecisionPolicy:
             reason=_reason(hypothesis, strategy),
         )
 
+    def next_after_unavailable(
+        self, state: RagState, hypothesis: RetryHypothesis
+    ) -> RetrievalStrategy | None:
+        """Pick the next strategy for the same hypothesis when the chosen one couldn't run.
+
+        The skipped strategy is already in ``attempted_strategies``, so it counts toward
+        ``max_strategies`` and isn't chosen again.
+        """
+
+        return self._next_strategy(state, hypothesis)
+
     def _next_strategy(
         self,
         state: RagState,

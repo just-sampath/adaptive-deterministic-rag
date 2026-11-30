@@ -16,13 +16,20 @@ from models.domain import (
     FollowupDecision,
     MessageRelevance,
     ModelResult,
+    RewriteDecision,
 )
 from services.contracts import FollowupDetector, TextModel
 from services.followup import ModelFollowupDetector
 from services.query_anchors import preserves_explicit_anchors
 from services.understanding import QueryUnderstandingService, query_drift_score
 from tests.fakes import FakeFollowupDetector, FakeTextModel
-from utils.errors import InfrastructureError, ProviderError
+from utils.errors import (
+    InfrastructureError,
+    ProviderError,
+    ProviderResponseError,
+    TransientProviderError,
+)
+from utils.request_context import StageFallback, collect_operations
 from utils.settings import ContextualizationConfig, RetrievalConfig
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
@@ -966,14 +973,60 @@ async def test_unexpected_detection_errors_propagate() -> None:
         await service.understand("And its limits?", make_history("m0"))
 
 
-async def test_rewrite_timeout_propagates_as_stage_timeout() -> None:
+class FailingTextModel:
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def complete(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        output_type: type[SchemaT],
+        max_output_tokens: int,
+    ) -> ModelResult[SchemaT]:
+        del model, system_prompt, user_prompt, output_type, max_output_tokens
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    ("model", "reason"),
+    [
+        (HangingTextModel(), "timeout"),
+        (FailingTextModel(TransientProviderError("busy")), "transient"),
+        (FailingTextModel(ProviderResponseError("invalid output")), "failed"),
+    ],
+    ids=["timeout", "transient", "invalid-output"],
+)
+async def test_a_failed_rewrite_falls_back_to_the_literal_question(
+    model: TextModel, reason: str
+) -> None:
     service = make_service(
         detector=FakeFollowupDetector(probability=1.0),
-        model=HangingTextModel(),
+        model=model,
         contextualization_timeout_seconds=0.01,
     )
 
-    with pytest.raises(TimeoutError):
+    with collect_operations() as collector:
+        result = await service.understand("And its limits?", make_history("m0"))
+
+    assert result.query.canonical_question == "And its limits?"
+    assert result.query.rewritten is False
+    assert result.query.relevant_conversation_context == ()
+    assert result.trace.rewrite_decision is RewriteDecision.FAILED
+    assert collector.take_fallbacks() == (
+        StageFallback(stage="contextualization", reason=reason, strategy=None),
+    )
+
+
+async def test_a_rewrite_bug_still_fails_the_request() -> None:
+    service = make_service(
+        detector=FakeFollowupDetector(probability=1.0),
+        model=FailingTextModel(RuntimeError("bug")),
+    )
+
+    with pytest.raises(RuntimeError, match="bug"):
         await service.understand("And its limits?", make_history("m0"))
 
 

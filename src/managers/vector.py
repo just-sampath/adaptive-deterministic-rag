@@ -48,7 +48,12 @@ class QdrantVectorManager:
         sparse_k: int,
     ) -> HybridHits:
         query_filter = self._filter(identity, filters)
-        dense_request = self._dense_request(query, query_filter, dense_k) if dense_k > 0 else None
+        # An empty dense vector means the embedding fell back; search with the sparse terms only.
+        dense_request = (
+            self._dense_request(query, query_filter, dense_k)
+            if dense_k > 0 and query.dense
+            else None
+        )
         sparse_request = (
             self._sparse_request(query, query_filter, sparse_k)
             if sparse_k > 0 and query.sparse.indices
