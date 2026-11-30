@@ -24,6 +24,11 @@ and score these dimensions independently:
 - strategy activation and repair rates;
 - provider-reported token usage and latency.
 
+The API doesn't accept history in the request. For a multi-turn case, first send each earlier user
+message with the same `conversation_id` and identity, then the golden question. The service reads
+only turns it stored itself with evidence provenance, so the fixture's `conversation_history`
+answers are a reference, not model input.
+
 Do not tune and report on the same set. Keep development and held-out suites separate and rerun them
 whenever prompts, models, retrieval budgets, fusion, context packing, or provider configuration
 changes.
@@ -33,6 +38,9 @@ changes.
 Join each trace to the `http.request.completed` event with the same `request_id`. The trace's
 `final_status` is the selected internal verdict. `final_source_ids` contains its verified chunk
 IDs. A later evidence check can withdraw that answer, and a store failure can prevent a response.
+`handler_outcome`, `returned_status` and `returned_document_ids` are stored only while
+`telemetry.write_accounting_fields` is on. `config/local.yaml` turns it on; the default is off, and
+traces written without it have none of the three.
 
 - Count returned answers by `returned_status` when `handler_outcome` is `returned`. Compare
   `returned_document_ids` with the question's expected documents. A returned abstention has an

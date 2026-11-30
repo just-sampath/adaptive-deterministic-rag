@@ -12,7 +12,7 @@ This record captures the failure hypotheses tested and the resulting safeguards.
 | Query recovery creates unbounded provider concurrency | Bounded with a configured semaphore |
 | Telemetry extends the response after the global RAG deadline | Detailed traces moved to the bounded background batch queue |
 | A trace is briefly unreadable before its batch reaches MongoDB | Pending traces are available through the telemetry service until persistence completes |
-| Shutdown discards queued telemetry | Worker receives a sentinel only after prior queue entries and is awaited before providers close |
+| Shutdown discards queued telemetry | `close()` marks the writer as closing and wakes the worker, which drains the queue for up to `shutdown_timeout_seconds` before providers close; anything left is counted and logged as abandoned |
 
 ## Review 2: configuration and trust boundaries
 

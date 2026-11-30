@@ -99,9 +99,9 @@ filter), and the rerank to the fusion order. A failed query-recovery model raise
 `QueryRecoveryUnavailableError`, and the handler moves on to the next strategy. A query variant
 whose search times out or fails transiently is caught inside its `run_all` child, so the other
 variants keep running; the try fails only if every variant failed. Only the vector search is
-caught: a MongoDB failure or timeout while hydrating a variant's hits fails the whole try. Each fallback is logged by
-type, collected on the request's `OperationCollector`, and emitted by the handler as
-`rag.stage.fallback`. Follow-up detection keeps its own fail-open path.
+caught: a MongoDB failure or timeout while hydrating a variant's hits fails the whole try. Each
+fallback is logged by type, collected on the request's `OperationCollector`, and emitted by the
+handler as `rag.stage.fallback`. Follow-up detection keeps its own fail-open path.
 
 When the attempt deadline expires, or a stage raises `TimeoutError` or `InfrastructureError`, the
 best verified answer found so far goes through final evidence checks before it can be returned as
@@ -243,9 +243,9 @@ Existing history stays on disk. New writes still pair the turn when contextualiz
 | Hypothesis | Signal | Strategy preference |
 |---|---|---|
 | `CONTEXT_CONTAMINATION` | Conversation facts were used and claims are unsupported or contradicted | `CONTEXT_ISOLATION` |
-| `QUERY_DRIFT` | Evidence is present but supports no material claim, or the question has multiple requirements and at least one lacks the evidence needed to answer it | `QUERY_RECOVERY`, `RECALL_EXPANSION` |
+| `QUERY_DRIFT` | The accepted question's drift score reaches the threshold, evidence is present but supports no material claim, or the question has multiple requirements and at least one lacks the evidence needed to answer it | `QUERY_RECOVERY`, `RECALL_EXPANSION` |
 | `NOT_ANSWERABLE` | Completeness judges the question not answerable | `RECALL_EXPANSION` |
-| `LOW_RECALL` | No evidence, or a missing requirement absent from the evidence | `RECALL_EXPANSION`, `QUERY_RECOVERY` |
+| `LOW_RECALL` | No evidence, completeness reports missing retrieval evidence (including an unverifiable `COMPLETE` verdict), or a missing requirement absent from the evidence | `RECALL_EXPANSION`, `QUERY_RECOVERY` |
 | `GENERATION_ONLY` | Evidence was present but the answer omitted it or added unsupported claims | `CONTEXT_ISOLATION` if conversation facts exist |
 | `UNCLASSIFIED` | None of the above | `RECALL_EXPANSION`, `QUERY_RECOVERY`, `CONTEXT_ISOLATION` |
 
@@ -284,7 +284,9 @@ produces two records; the retry decision and labels go on the repair record, so 
 record has neither, even though it failed. Passing attempts carry no failure labels.
 
 A verified partial answer needs faithful claims, at least one verified source, and at least one
-answered requirement. Among partials, more answered requirements wins, then fewer unanswered ones.
+answered requirement. With verification enabled it also needs every requirement named, every
+answered requirement backed by packed evidence, and at least one requirement reported missing.
+Among partials, more answered requirements wins, then fewer unanswered ones.
 It always ends with a disclosure of what could not be verified.
 
 Each of the four strategy modules exposes a declarative `StrategyPlan` holding a `RetrievalPlan`.
@@ -297,8 +299,9 @@ branches; they never name a strategy, add one, or change a budget.
 
 The `QueryEncoder` encodes each query once: a dense vector from the `EmbeddingProvider` through the
 single-flight cache, and a BM25 sparse vector from the `SparseEncoder`. Qdrant applies IDF on the
-server. The Qdrant manager sends both searches in one batched request, appending immutable tenant,
-role, and `active` filters to validated `metadata.*` filters. Qdrant returns identifiers and scores
+server. The Qdrant manager sends both searches in one batched request, with the immutable tenant,
+role, and `active` filters and the validated `metadata.*` filters all required in one `must`
+clause. Qdrant returns identifiers and scores
 only. Reciprocal rank fusion (or the configured weighted fusion) runs in Python and keeps each
 candidate's dense and sparse score and rank.
 
@@ -355,7 +358,7 @@ Two MongoDB collections are used:
 
 | Collection | Content |
 |---|---|
-| `telemetry_events` | Low-cardinality HTTP, attempt, retry-decision, repair, metadata-mismatch, evidence-withdrawal, completion, and error events |
+| `telemetry_events` | Low-cardinality HTTP, request-start, attempt, retry-decision, repair, stage-fallback, metadata-mismatch, evidence-withdrawal, completion, and error events |
 | `rag_request_traces` | Full bounded workflow trace: contextualization, per-list scores and ranks, evaluations, retry decisions, model versions, provider request IDs, and usage |
 
 Trace content is controlled by `telemetry.content_mode`: `full`, `redacted`, or `metadata_only`.

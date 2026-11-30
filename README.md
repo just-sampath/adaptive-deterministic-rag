@@ -46,7 +46,7 @@ putting speculative code in the current runtime.
 | `src/providers/` | OpenAI, Cohere, MongoDB and Qdrant adapters, the BM25 sparse encoder and the offline passage tokenizer |
 | `src/managers/` | All normal runtime MongoDB and Qdrant operations |
 | `src/db/` | Collection declarations, physical vector index naming, and idempotent startup initialization |
-| `src/utils/` | Settings, prompts, logging, errors, shared word lists, and task-local request context |
+| `src/utils/` | Settings, prompts, logging, errors, provider retries, optional-stage fallbacks, concurrency helpers, shared word lists, and task-local request context |
 | `scripts/seed_dummy_data.py` | The only dummy-data/vector writer; local development only |
 | `scripts/smoke_live_providers.py` | One live call per provider operation; checks keys, models, and schemas |
 | `scripts/prefetch_tokenizer.py` | Prepare the pinned vocabulary for offline evidence packing |
@@ -96,7 +96,7 @@ from environment variables with no application prefix.
 | --- | --- |
 | `config/default.yaml` | Models, candidate budgets, follow-up detection, policy bounds, timeouts, provider retries, collection alias, sparse encoder |
 | `config/local.yaml` | Local-only overrides: `DEBUG` logging, trace accounting fields, and smaller telemetry queue and batch sizes |
-| Environment / `.env` | API keys, MongoDB URI, Qdrant URL/key, trusted-header secrets |
+| Environment / `.env` | API keys, OpenAI and Cohere base URLs, MongoDB URI, Qdrant URL/key, trusted-header secrets |
 | Environment / `.env` | `APP_ENV`, `CONFIG_DIR`, and `TELEMETRY_HASH_KEY` |
 
 `APP_ENV=local` loads `default.yaml` and then `local.yaml`. Other environments load only
@@ -313,7 +313,7 @@ A trusted reverse proxy must authenticate the caller, strip client-supplied iden
 inject these values. Replace this adapter with verified OIDC/JWT authentication before exposing the
 service directly to untrusted clients.
 
-Example query:
+Example query. Put your own `AUTH_SHARED_TOKEN` value in `X-Auth-Token`:
 
 ```bash
 curl -sS http://localhost:8000/v1/rag/query \
@@ -370,8 +370,8 @@ into the new physical collection, then switch the alias.
 ## Answers and conversational queries
 
 With a `conversation_id`, the service stores the user message and the assistant answer together.
-The stored answer preserves partial-answer disclosures and ordinary Markdown. Generated evidence
-markers are removed before citation numbering. The service reads history only when
+The stored answer preserves partial-answer disclosures and ordinary Markdown, but not citation
+markers: every marker is removed from the stored copy. The service reads history only when
 `contextualization.enabled` is true. It walks recent complete pairs for the same tenant, user and
 conversation, stopping at the first pair whose evidence it cannot verify against current access,
 document versions, passage content and request filters. Legacy turns remain stored. They cannot
@@ -427,8 +427,9 @@ is `SERVICE_UNAVAILABLE` (503), including a transient failure whose retry also f
 fit and a Qdrant rate limit. `GET /health/ready` reports a failed or timed-out dependency as
 503.
 Partial answers end with a verification disclosure that lists the unanswered requirements.
-`metadata.degraded` is true when a stage timeout or infrastructure failure was salvaged into a
-verified partial answer.
+`metadata.degraded` is true when the attempt deadline, a stage or client timeout, or an
+infrastructure failure ended the attempts and an earlier verified partial answer was returned
+instead.
 
 Optional stages fall back instead of failing the request when they time out or their provider
 fails after its retry. A failed rewrite answers the literal question, a failed query embedding

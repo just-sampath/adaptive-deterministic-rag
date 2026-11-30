@@ -73,7 +73,8 @@ There is no separate build step. `docker compose up --build` builds and runs the
   citations from that final read.
 - Authorize conversation pairs before either history-consuming stage. Recheck inherited evidence
   with the winning attempt before delivery. Preserve the partial disclosure when saving a turn.
-  Deploy compatible readers everywhere before enabling enriched conversation writes.
+  Enriched conversation writes are on by default. Turn them off while an instance that can't read
+  them is still running, and once they begin, roll back only to readers that accept both formats.
 - `scripts/seed_dummy_data.py` is the only vector writer, and it refuses to run unless
   `APP_ENV=local`. No file under `src/` writes Qdrant points or imports `scripts`
   (`tests/test_seed_boundary.py` enforces both). Don't add an ingestion or write route.
@@ -99,7 +100,10 @@ There is no separate build step. `docker compose up --build` builds and runs the
 - **Deterministic policy stays apart from I/O.** Decisions live in handlers and services; MongoDB
   and Qdrant calls live in managers; SDK clients live in providers.
 - **Option sets are `StrEnum` or `Literal` types** in `utils/settings.py`, so an invalid value is a
-  type error and a startup error.
+  type error and a startup error. Exception: `auth.mode` and the `provider` names (`ai`, `mongodb`,
+  `vector_store`, `reranker`) are plain `str`. A field validator limits `auth.mode` to
+  `trusted_headers`. Tests set the providers to `fake`, and `container.py` rejects any unsupported
+  provider name before it builds a client. An invalid value still fails startup.
 - **Settings** are read and validated once in `utils/settings.py`. Unknown YAML keys fail startup,
   and invalid values fail closed rather than silently taking a default. A new setting is documented
   everywhere settings are listed: `config/default.yaml` (and `config/local.yaml` if it needs a local
@@ -118,14 +122,15 @@ There is no separate build step. `docker compose up --build` builds and runs the
   OpenAI client is built with its own retries off. Retry inside each concurrent child, never
   around `run_pair` or `run_all`. Don't retry timeouts or invalid responses, and don't add
   application retries for MongoDB inside a request: PyMongo keeps its default retryable reads and
-  writes. The telemetry writer's single replay of a trace batch is the one retry outside this
-  helper.
+  writes. Outside a request, the telemetry writer's single replay of a trace batch is the one
+  application retry; the local seed script leaves retries to its OpenAI client's own setting.
 - **Optional stages fall back; required stages fail closed.** The rewrite, the query embedding,
-  the rerank, the query-recovery model and one query variant's search use fixed fallbacks after a
-  timeout or a provider failure their retry didn't clear, through `utils/fallback.py`, and each
-  is reported as `rag.stage.fallback`. MongoDB, the other searches, generation and the judges
-  have none. A fallback never drops a filter, skips the MongoDB recheck or skips a judge, model
-  output never chooses one, and it doesn't set `metadata.degraded`.
+  the rerank and the query-recovery model use fixed fallbacks after a timeout or a provider
+  failure their retry didn't clear, and one query variant's search is dropped after a timeout or
+  a transient failure. Each goes through `utils/fallback.py` and is reported as
+  `rag.stage.fallback`. MongoDB, the other searches, generation and the judges have none. A
+  fallback never drops a filter, skips the MongoDB recheck or skips a judge, model output never
+  chooses one, and it doesn't set `metadata.degraded`.
 - **Keep ports narrow.** Add the smallest `Protocol` only when an existing one can't do the job, and
   follow the safe extension checklist in `docs/architecture.md`.
 - **Encoder or vector-layout changes** get a new fingerprint and a new physical collection. Reindex,
@@ -174,7 +179,7 @@ committed.
 
 | Folder | Holds | Git |
 | --- | --- | --- |
-| `FeatureScopes/` | Work not yet done: feature scopes, implementation plans, briefs shared by several plans, mock-ups, reviews waiting for action | Untracked; never stage it (or add it to `.gitignore`) |
+| `FeatureScopes/` | Work not yet done: feature scopes, implementation plans, briefs shared by several plans, mock-ups, reviews waiting for action | In `.gitignore`; never stage or force-add it |
 | `ImplementedFeatures/` | Finished work: the scopes, plans and briefs of features that have shipped, kept for reference | In `.gitignore` |
 
 - **These files can be the only copy.** They are not on the remote. Never delete, overwrite or clean
