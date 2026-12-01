@@ -19,6 +19,11 @@ STANDARD_ABSTENTION = (
     "I could not find sufficient information in the available documents to answer this reliably."
 )
 
+# Ends a partial answer whose unanswered requirements can't be quoted in the caller's words.
+UNVERIFIED_PARTS_DISCLOSURE = (
+    "I could not verify every part of this question from the available sources."
+)
+
 PROMPT_VERSIONS = {
     "contextualizer": "query_contextualizer:v1",
     "followup_detector": "followup_detector:v1",

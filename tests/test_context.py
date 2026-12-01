@@ -548,6 +548,75 @@ def test_context_packer_limits_document_share_when_multiple_documents_exist() ->
     assert context.token_count == 200
 
 
+def test_budget_the_document_share_leaves_unused_goes_to_what_it_held_back() -> None:
+    first, second, third = (
+        _chunk(f"guide-{index}", document_id="guide", sequence=index, tokens=100)
+        for index in range(3)
+    )
+    stray = _chunk("stray", document_id="other", tokens=100)
+    # A neighbour of the third guide chunk can only join once that chunk is packed.
+    neighbor = _chunk("guide-next", document_id="guide", sequence=3, tokens=50)
+    candidates = [
+        _ranked(first, 1),
+        _ranked(second, 2),
+        _ranked(third, 3),
+        _neighbor(neighbor, third.id),
+        _ranked(stray, 4),
+    ]
+    packer = ContextPacker(
+        _config(max_tokens=450, max_document_share=0.5, max_neighbors_per_seed=1),
+        lambda text: 1,
+    )
+
+    packed = packer.pack(candidates)
+
+    # First pass: two guide chunks (the 225 share), then the stray. Second pass, in rank order:
+    # the third guide chunk fits the overall budget, and its neighbour then fills the rest.
+    assert _ids(packed.chunks) == ["guide-0", "guide-1", "guide-2", "guide-next", "stray"]
+    assert packed.token_count == 450
+
+
+def test_second_pass_keeps_a_previous_neighbour_offered_before_its_seed() -> None:
+    first, second, third = (
+        _chunk(f"guide-{sequence}", document_id="guide", sequence=sequence, tokens=100)
+        for sequence in (0, 2, 4)
+    )
+    stray = _chunk("stray", document_id="other", tokens=100)
+    previous = _chunk("guide-3", document_id="guide", sequence=3, tokens=50)
+    candidates = [
+        _ranked(first, 1),
+        _ranked(second, 2),
+        _neighbor(previous, third.id),
+        _ranked(third, 3),
+        _ranked(stray, 4),
+    ]
+    packer = ContextPacker(
+        _config(max_tokens=450, max_document_share=0.5, max_neighbors_per_seed=1),
+        lambda text: 1,
+    )
+
+    packed = packer.pack(candidates)
+
+    # The first pass refused the third seed, so its neighbour waited; the second pass offers the
+    # neighbour before its seed again, and it must wait again rather than stay refused.
+    assert _ids(packed.chunks) == ["guide-0", "guide-2", "guide-3", "guide-4", "stray"]
+    assert packed.token_count == 450
+
+
+def test_second_pass_still_respects_the_overall_budget() -> None:
+    first, second = (
+        _chunk(f"guide-{index}", document_id="guide", sequence=index, tokens=100)
+        for index in range(2)
+    )
+    stray = _chunk("stray", document_id="other", tokens=100)
+    packer = ContextPacker(_config(max_tokens=260, max_document_share=0.5), lambda text: 1)
+
+    packed = packer.pack([_ranked(first, 1), _ranked(second, 2), _ranked(stray, 3)])
+
+    assert _ids(packed.chunks) == ["guide-0", "stray"]
+    assert packed.token_count == 200
+
+
 @pytest.mark.parametrize(
     ("other_text", "other_count"),
     [("short", 257), ("é" * 129, 20)],

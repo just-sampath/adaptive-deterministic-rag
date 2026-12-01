@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -28,6 +29,11 @@ from utils.settings import PolicyConfig, RetrievalConfig
 _UNSUPPORTED = frozenset(
     {FaithfulnessStatus.UNSUPPORTED_CLAIMS, FaithfulnessStatus.CONTRADICTED_CLAIMS}
 )
+# The evidence lacks what the question asks for, so a repair can't supply it.
+_UNREPAIRABLE_COMPLETENESS = frozenset(
+    {CompletenessStatus.MISSING_RETRIEVAL_EVIDENCE, CompletenessStatus.QUESTION_NOT_ANSWERABLE}
+)
+_WORD = re.compile(r"\w+")
 _PREFERENCES: Mapping[RetryHypothesis, tuple[RetrievalStrategy, ...]] = {
     RetryHypothesis.CONTEXT_CONTAMINATION: (RetrievalStrategy.CONTEXT_ISOLATION,),
     RetryHypothesis.QUERY_DRIFT: (
@@ -84,8 +90,9 @@ class DecisionPolicy:
     def can_repair(self, state: RagState, evaluation: EvaluationResult) -> bool:
         """Repair answers the evidence can fix: omitted content, or claims to remove or correct.
 
-        Removing unsupported claims only helps an answer that is otherwise complete; when the
-        question isn't answerable from the evidence, a later strategy needs the single repair more.
+        Removing unsupported claims only helps an answer that is otherwise complete. When the
+        evidence lacks a requirement, or the question isn't answerable from it, a later strategy
+        needs the single repair more, even if correcting evidence exists.
         """
 
         faithfulness = evaluation.faithfulness
@@ -100,7 +107,7 @@ class DecisionPolicy:
                     and completeness.failure_type is CompletenessStatus.COMPLETE
                 )
             )
-            and completeness.failure_type is not CompletenessStatus.MISSING_RETRIEVAL_EVIDENCE
+            and completeness.failure_type not in _UNREPAIRABLE_COMPLETENESS
             and faithfulness.failure_type is not FaithfulnessStatus.NO_SUPPORTED_MATERIAL_CLAIMS
         )
 
@@ -217,6 +224,9 @@ class DecisionPolicy:
             strategy=strategy,
             generation_repaired=repaired,
             answered_requirements=answered,
+            missing_requirements=sum(
+                item.status is RequirementStatus.MISSING for item in requirements
+            ),
             evidence_refs=evidence_refs,
         )
         best = state.best_verified_answer
@@ -229,7 +239,7 @@ def _outranks(candidate: VerifiedAnswer, best: VerifiedAnswer) -> bool:
 
     if candidate.answered_requirements != best.answered_requirements:
         return candidate.answered_requirements > best.answered_requirements
-    return len(candidate.unanswered_requirements) < len(best.unanswered_requirements)
+    return candidate.missing_requirements < best.missing_requirements
 
 
 def _classify(
@@ -289,7 +299,29 @@ def _unanswered(
     state: RagState,
     requirements: tuple[RequirementEvaluation, ...],
 ) -> tuple[str, ...]:
+    """Return the missing requirements as the judge wrote them, if each quotes the caller.
+
+    This text reaches the caller unverified, so every requirement must be a run of consecutive
+    words from the literal question, ignoring case and punctuation. Numbers, negations and
+    reference words count, and the accepted rewrite doesn't, because the model wrote it. Otherwise
+    the list is the literal question.
+    """
+
     missing = tuple(
         item.requirement for item in requirements if item.status is RequirementStatus.MISSING
     )
-    return missing or (state.query.literal_question,)
+    asked = _words(state.query.literal_question)
+    if missing and all(_quotes(_words(requirement), asked) for requirement in missing):
+        return missing
+    return (state.query.literal_question,)
+
+
+def _words(text: str) -> tuple[str, ...]:
+    return tuple(word.casefold() for word in _WORD.findall(text))
+
+
+def _quotes(words: tuple[str, ...], asked: tuple[str, ...]) -> bool:
+    size = len(words)
+    return size > 0 and any(
+        asked[start : start + size] == words for start in range(len(asked) - size + 1)
+    )

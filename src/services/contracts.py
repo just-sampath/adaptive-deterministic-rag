@@ -81,7 +81,9 @@ class QueryEncoder(Protocol):
     @property
     def requires_idf_modifier(self) -> bool: ...
 
-    async def encode(self, text: str) -> EncodedQuery: ...
+    async def encode(self, text: str, *, scope: str) -> EncodedQuery:
+        """Encode ``text``; any reuse between calls stays within one ``scope`` (a tenant)."""
+        ...
 
 
 class VectorSearch(Protocol):

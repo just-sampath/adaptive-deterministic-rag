@@ -66,7 +66,9 @@ Shared objects are either SDK clients intended for concurrent use or synchroniza
 - recovered query variants run with `run_all` under a semaphore created per call;
 - the query-embedding cache is single-flight: concurrent misses for the same text share one call,
   and only the leader retries it. A leader with too little time left for its retry hands the call
-  to a waiter instead of passing on the failure;
+  to a waiter instead of passing on the failure. Entries and shared calls are keyed by tenant,
+  because a hit shows in the trace as a missing embedding call and would reveal another tenant's
+  recent query;
 - telemetry uses a bounded queue and one background batch writer;
 - shutdown stops acceptance, drains queued telemetry within a bounded time, then closes providers.
 
@@ -106,7 +108,11 @@ handler as `rag.stage.fallback`. Follow-up detection keeps its own fail-open pat
 When the attempt deadline expires, or a stage raises `TimeoutError` or `InfrastructureError`, the
 best verified answer found so far goes through final evidence checks before it can be returned as
 `VERIFIED_PARTIAL` with `metadata.degraded = true`.
-Without one, the error is raised unchanged. A nested provider timeout remains an operation timeout;
+Without one, an expired attempt deadline after at least one finished strategy returns the
+standard abstention, also degraded, naming the last strategy that finished. A finished strategy
+may have stopped before the judges, for example with no evidence or an empty draft; either way
+none verified an answer.
+Otherwise the error is raised unchanged. A nested provider timeout remains an operation timeout;
 only an expired request or attempt deadline is reported as `REQUEST_DEADLINE_EXCEEDED`.
 
 Each adapter translates its own client's timeout at its boundary, before the broad SDK error
@@ -160,14 +166,16 @@ the dense dimension, so any encoder or layout change needs a new collection.
 
 1. fails startup when the alias points to a different collection (reindex, then switch the alias),
    or when a plain collection already uses the alias name (legacy layout);
-2. creates the physical collection if absent, with a cosine dense vector and a sparse vector that
-   uses Qdrant's IDF modifier when the sparse encoder requires it;
-3. validates the dense vector size and cosine distance, the named sparse vector, and its IDF
+2. outside `APP_ENV=local`, fails startup when the alias is missing, so the API never reports ready
+   over an empty index it created itself; the indexer builds the collection and attaches the alias;
+3. with `APP_ENV=local`, creates the physical collection if absent, with a cosine dense vector and
+   a sparse vector that uses Qdrant's IDF modifier when the sparse encoder requires it;
+4. validates the dense vector size and cosine distance, the named sparse vector, and its IDF
    modifier, and fails startup on any conflict;
-4. ensures keyword payload indexes for tenant, role, document, version, and section, and a boolean
+5. ensures keyword payload indexes for tenant, role, document, version, and section, and a boolean
    index for `active`;
-5. attaches the alias to the physical collection when it was absent, accepting only a concurrent
-   create that targets the same collection.
+6. with `APP_ENV=local`, attaches the alias to the physical collection when it was absent,
+   accepting only a concurrent create that targets the same collection.
 
 Queries and readiness checks always address the alias.
 
@@ -181,17 +189,18 @@ Queries and readiness checks always address the alias.
 | Verification enabled and a draft has no letter or digit outside its markers, more than 32 markers, or more than 32 labels in one marker | Skip both judges, record the attempt outcome, keep any earlier partial, and classify `UNCLASSIFIED`. A blank repair still spends the repair |
 | Evaluators both pass | Select `COMPLETE` for final evidence checks. With verification enabled, every marker must be supported at its position and every answered requirement must cite packed evidence |
 | Verification enabled and the completeness judge reports `COMPLETE` with no named requirement or no valid support | Fail the attempt as missing retrieval evidence. It yields no partial and no repair, and the policy picks the next unused strategy |
-| Correctable generation failure and repair unused | Repair once, then reevaluate. Correctable means the answer omitted content the evidence holds, correcting evidence exists, or an otherwise complete answer has unsupported or contradicted claims to remove; never when the evidence lacks a requirement or no material claim is supported |
+| Correctable generation failure and repair unused | Repair once, then reevaluate. Correctable means the answer omitted content the evidence holds, correcting evidence exists, or an otherwise complete answer has unsupported or contradicted claims to remove; never when the evidence lacks a requirement, the question isn't answerable from it, or no material claim is supported |
 | Any other failure | Classify a retry hypothesis and run its next unused strategy |
 | An optional stage times out or its provider fails after the retry | Use its fixed fallback (literal question, sparse-only search, fusion order, or the variants that searched), emit `rag.stage.fallback` and continue. The answer is not marked degraded |
 | The query-recovery model fails | Count `QUERY_RECOVERY` as tried, with no attempt record, and run the next unused strategy for the same hypothesis |
 | Budget spent and a verified partial answer exists | Select the best partial for final evidence checks |
 | No answer with verified support | Return `INSUFFICIENT_EVIDENCE` |
 | Attempt deadline or stage failure after a verified partial | Select the best partial for final evidence checks and mark it degraded |
+| Attempt deadline after at least one finished strategy, nothing verified | Return the standard abstention, marked degraded |
 | All current and inherited evidence still matches | Present the selected answer and its current verified sources. Store the same partial disclosure with the plain-text answer |
 | A selected or inherited passage disappeared, changed or no longer qualifies | Present and save the standard abstention with empty sources and citations |
 | Final evidence read fails or times out | Propagate the operational error |
-| Provider or deadline failure with nothing verified | Raise a typed operational error |
+| Provider failure with nothing verified, or attempt deadline before any strategy finished | Raise a typed operational error |
 
 Query understanding is optional (`contextualization.enabled`). With conversation history, the
 configured `FollowupDetector` (`model`, `heuristic`, or `always`) returns a follow-up probability and
@@ -225,8 +234,14 @@ empty reference set. Even a partial excerpt retains the whole pair's dependencie
 The reference limit across the window and per saved turn is
 `history_messages × max_seed_chunks × (1 + max_neighbors_per_seed)`. Finalization rechecks
 the union of inherited refs and all packed refs from the winning attempt before delivery.
-Public sources and citations come only from the current winning evidence. If the combined
-refs exceed the persistence limit, save the presented history text with unknown provenance.
+History is inherited only when it reached the selected answer: through an accepted rewrite,
+which every stage receives, or through conversation facts in the prompts of an attempt whose
+strategy didn't isolate them. Follow-up detection alone only chooses between those paths and the
+literal question, so a question answered as asked saves only its own packed refs. This keeps a
+conversation's dependencies from accumulating across standalone questions, where one edited
+passage would otherwise hide the whole history. Public sources and citations come only from the
+current winning evidence. If the combined refs exceed the persistence limit, save the presented
+history text with unknown provenance.
 
 The manager appends the user message and assistant history text in one update and retains the
 latest 100 messages. The history text omits generated evidence markers and keeps the same
@@ -268,6 +283,9 @@ understanding reaches the retry policy with the literal question or an accepted 
 lost no terms or stayed below the threshold. The policy also checks that threshold when called directly.
 Query recovery can add the literal as a search variant when the accepted rewrite lost terms.
 All recovery variants leave the answer target intact, including when isolation reuses evidence.
+`retrieval.max_query_variants` caps the primary variants (accepted question, literal question,
+keyword query) and accepts 1 to 3, so a configuration that still sets the former default of 4
+fails startup; decomposed queries have their own `max_decomposed_queries` limit.
 
 The judges' `passed` flag always follows their status (`SUPPORTED`, `COMPLETE`): the strict output
 schema cannot tie the two fields together, so a disagreeing flag is overridden rather than failing
@@ -286,8 +304,12 @@ record has neither, even though it failed. Passing attempts carry no failure lab
 A verified partial answer needs faithful claims, at least one verified source, and at least one
 answered requirement. With verification enabled it also needs every requirement named, every
 answered requirement backed by packed evidence, and at least one requirement reported missing.
-Among partials, more answered requirements wins, then fewer unanswered ones.
-It always ends with a disclosure of what could not be verified.
+Among partials, more answered requirements wins, then fewer missing ones as the judge counted
+them. It always ends with a disclosure of what could not be verified. The judge's requirement text
+reaches the caller unverified, so the disclosure quotes it only when each missing requirement is
+a run of consecutive words from the literal question, ignoring case and punctuation. Numbers,
+negations and reference words count, and the accepted rewrite doesn't, because the model wrote
+it. Otherwise it uses a fixed sentence and `unanswered_requirements` holds the literal question.
 
 Each of the four strategy modules exposes a declarative `StrategyPlan` holding a `RetrievalPlan`.
 The registry rejects a graph that repeats a strategy or omits one. Configuration caps both strategy
@@ -331,8 +353,11 @@ count and the local measurement. The default counter measures UTF-8 bytes. A ver
 counts the passage as ordinary text, including any stored header or literal special-token spelling.
 Both the document share and total use this charge. Only documents with a seed
 that individually fits the total budget count toward the share limit. A sole qualifying document
-can use the full budget. A zero neighbor limit returns the deduplicated seeds before any neighbor
-lookup. `PackedContext.token_count` reports the resulting packing units. Provider usage is recorded
+can use the full budget. When the share limit refused a passage, a second pass offers every
+passage left out, in rank order, without the share limit; the total budget and the seed and
+neighbour limits still apply, and a neighbour still waits for its seed. The share limit therefore
+decides who comes first, not how much of the budget is used. A zero neighbor limit returns the
+deduplicated seeds before any neighbor lookup. `PackedContext.token_count` reports the resulting packing units. Provider usage is recorded
 separately.
 
 Before generation, the handler captures each packed chunk ID, document and version ID, and a

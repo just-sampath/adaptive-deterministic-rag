@@ -72,15 +72,6 @@ async def resolve_identity(request: Request, context: Context) -> Identity:
 RequestIdentity = Annotated[Identity, Depends(resolve_identity)]
 
 
-def require_admin(identity: RequestIdentity, context: Context) -> Identity:
-    if context.settings.auth.admin_role not in identity.roles:
-        raise AuthorizationError("Administrator role required")
-    return identity
-
-
-AdminIdentity = Annotated[Identity, Depends(require_admin)]
-
-
 def require_debug_access(
     request: Request,
     identity: RequestIdentity,

@@ -64,7 +64,7 @@ retrieval:
   recall_sparse_k: 100
   recall_candidate_k: 80
   generation_k: 8
-  max_query_variants: 4
+  max_query_variants: 3
   max_decomposed_queries: 3
   query_variant_concurrency: 4
   query_drift_threshold: 0.5

@@ -118,7 +118,8 @@ class FakeQueryEncoder:
     def __init__(self) -> None:
         self.encode_calls = 0
 
-    async def encode(self, text: str) -> EncodedQuery:
+    async def encode(self, text: str, *, scope: str) -> EncodedQuery:
+        del scope
         self.encode_calls += 1
         return EncodedQuery(
             text=text,

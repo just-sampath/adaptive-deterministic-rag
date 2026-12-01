@@ -246,7 +246,7 @@ async def stores() -> AsyncIterator[Stores]:
     )
     mongo_client = cast(AsyncMongoClient[dict[str, Any]], object())
     await DatabaseInitializer(
-        mongo_client, client, mongo=MongoConfig(), index=index
+        mongo_client, client, mongo=MongoConfig(), index=index, create_missing_index=True
     )._ensure_qdrant()
     yield Stores(
         mongo=FakeMongo(),

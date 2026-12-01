@@ -137,12 +137,19 @@ class ContextPacker:
         packing = _Packing(self._config, unique, costs)
         for position, item in enumerate(unique):
             packing.offer(position, item)
+        if packing.capped:
+            # The share limit spreads the budget across documents; it shouldn't leave budget
+            # unused. A second pass offers what it held back, in rank order, without it.
+            packing.lift_document_cap()
+            for position, item in enumerate(unique):
+                if position not in packing.chosen:
+                    packing.offer(position, item)
         chunks = tuple(item for position, item in enumerate(unique) if position in packing.chosen)
         return PackedContext(chunks=chunks, token_count=packing.tokens)
 
 
 class _Packing:
-    """One greedy pass; a neighbour is decided only after its anchor seed is decided.
+    """Greedy packing state; a neighbour is decided only after its anchor seed is decided.
 
     Items are tracked by candidate position. A neighbour offered by several anchors is admitted
     at most once, under the first anchor whose seed was packed.
@@ -163,6 +170,18 @@ class _Packing:
         self._neighbors = 0
         self.chosen: set[int] = set()
         self.tokens = 0
+        # Set when the document share, and not the overall budget, refused an item.
+        self.capped = False
+
+    def lift_document_cap(self) -> None:
+        """Prepare a second pass over the refused items with only the overall budget.
+
+        Seeds that weren't packed are undecided again, so their neighbours wait for them.
+        """
+
+        self._document_cap = self._config.max_tokens
+        self._seed_decisions = {key: True for key, packed in self._seed_decisions.items() if packed}
+        self._waiting.clear()
 
     def offer(self, position: int, item: RankedChunk) -> None:
         if item.is_neighbor:
@@ -199,11 +218,13 @@ class _Packing:
         )
 
     def _fits(self, chunk: Chunk, position: int) -> bool:
-        document_total = self._document_tokens.get(chunk.document_id, 0) + self._costs[position]
-        return (
-            self.tokens + self._costs[position] <= self._config.max_tokens
-            and document_total <= self._document_cap
-        )
+        cost = self._costs[position]
+        if self.tokens + cost > self._config.max_tokens:
+            return False
+        if self._document_tokens.get(chunk.document_id, 0) + cost > self._document_cap:
+            self.capped = True
+            return False
+        return True
 
     def _take(self, position: int, chunk: Chunk) -> None:
         self.chosen.add(position)

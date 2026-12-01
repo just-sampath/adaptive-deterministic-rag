@@ -63,7 +63,10 @@ class HangingEmbeddings(FakeEmbeddings):
 async def test_concurrent_identical_misses_share_one_provider_call() -> None:
     provider = GatedEmbeddings()
     cache = EmbeddingCache(max_entries=4)
-    tasks = [asyncio.create_task(cache.get_or_create("same query", provider)) for _ in range(5)]
+    tasks = [
+        asyncio.create_task(cache.get_or_create("same query", provider, scope="tenant-a"))
+        for _ in range(5)
+    ]
     await asyncio.sleep(0)
 
     provider.release.set()
@@ -77,12 +80,15 @@ async def test_concurrent_identical_misses_share_one_provider_call() -> None:
 async def test_failed_embedding_reaches_all_waiters_and_is_not_cached() -> None:
     provider = GatedEmbeddings(failures=1)
     cache = EmbeddingCache(max_entries=4)
-    tasks = [asyncio.create_task(cache.get_or_create("query", provider)) for _ in range(3)]
+    tasks = [
+        asyncio.create_task(cache.get_or_create("query", provider, scope="tenant-a"))
+        for _ in range(3)
+    ]
     await asyncio.sleep(0)
 
     provider.release.set()
     outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-    retry = await cache.get_or_create("query", provider)
+    retry = await cache.get_or_create("query", provider, scope="tenant-a")
 
     assert all(isinstance(outcome, ProviderError) for outcome in outcomes)
     assert provider.calls == 2
@@ -92,9 +98,9 @@ async def test_failed_embedding_reaches_all_waiters_and_is_not_cached() -> None:
 async def test_cancelled_leader_hands_the_miss_to_a_waiter_instead_of_failing_it() -> None:
     provider = GatedEmbeddings()
     cache = EmbeddingCache(max_entries=4)
-    leader = asyncio.create_task(cache.get_or_create("query", provider))
+    leader = asyncio.create_task(cache.get_or_create("query", provider, scope="tenant-a"))
     await asyncio.sleep(0)
-    waiter = asyncio.create_task(cache.get_or_create("query", provider))
+    waiter = asyncio.create_task(cache.get_or_create("query", provider, scope="tenant-a"))
     await asyncio.sleep(0)
 
     leader.cancel()
@@ -124,9 +130,9 @@ async def test_leader_timeout_does_not_fail_a_waiter_that_still_has_budget() -> 
         cache=cache,
         embedding_timeout_seconds=5,
     )
-    leader = asyncio.create_task(leader_encoder.encode("query"))
+    leader = asyncio.create_task(leader_encoder.encode("query", scope="tenant-a"))
     await asyncio.sleep(0)
-    waiter = asyncio.create_task(waiter_encoder.encode("query"))
+    waiter = asyncio.create_task(waiter_encoder.encode("query", scope="tenant-a"))
 
     # The leader's own stage ran out, so it searches with sparse terms alone.
     fallen_back = await leader
@@ -142,9 +148,9 @@ async def test_cache_keys_are_case_sensitive_and_whitespace_normalized() -> None
     provider = FakeEmbeddings()
     cache = EmbeddingCache(max_entries=4)
 
-    await cache.get_or_create("Query", provider)
-    await cache.get_or_create("query", provider)
-    await cache.get_or_create("  Query   ", provider)
+    await cache.get_or_create("Query", provider, scope="tenant-a")
+    await cache.get_or_create("query", provider, scope="tenant-a")
+    await cache.get_or_create("  Query   ", provider, scope="tenant-a")
 
     assert provider.query_calls == 2
 
@@ -154,19 +160,37 @@ async def test_cache_keys_include_the_provider_fingerprint() -> None:
     first = FakeEmbeddings()
     second = OtherFingerprint()
 
-    await cache.get_or_create("query", first)
-    await cache.get_or_create("query", second)
+    await cache.get_or_create("query", first, scope="tenant-a")
+    await cache.get_or_create("query", second, scope="tenant-a")
 
     assert first.query_calls == 1
     assert second.query_calls == 1
+
+
+async def test_tenants_never_share_cached_or_in_flight_embeddings() -> None:
+    provider = GatedEmbeddings()
+    cache = EmbeddingCache(max_entries=4)
+    first = [
+        asyncio.create_task(cache.get_or_create("same query", provider, scope=tenant))
+        for tenant in ("tenant-a", "tenant-b")
+    ]
+    await asyncio.sleep(0)
+    provider.release.set()
+    concurrent = await asyncio.gather(*first)
+    later = await cache.get_or_create("same query", provider, scope="tenant-b")
+
+    # Each tenant made its own call; only a tenant's own earlier lookup is reused.
+    assert provider.calls == 2
+    assert [result.cached for result in concurrent] == [False, False]
+    assert later.cached is True
 
 
 async def test_cache_hit_reports_no_usage_or_request_and_keeps_the_vector() -> None:
     provider = FakeEmbeddings()
     cache = EmbeddingCache(max_entries=4)
 
-    first = await cache.get_or_create("query", provider)
-    second = await cache.get_or_create("query", provider)
+    first = await cache.get_or_create("query", provider, scope="tenant-a")
+    second = await cache.get_or_create("query", provider, scope="tenant-a")
 
     assert first.cached is False
     assert second.cached is True
@@ -179,9 +203,9 @@ async def test_least_recently_used_entry_is_evicted() -> None:
     provider = FakeEmbeddings()
     cache = EmbeddingCache(max_entries=1)
 
-    await cache.get_or_create("alpha", provider)
-    await cache.get_or_create("beta", provider)
-    await cache.get_or_create("alpha", provider)
+    await cache.get_or_create("alpha", provider, scope="tenant-a")
+    await cache.get_or_create("beta", provider, scope="tenant-a")
+    await cache.get_or_create("alpha", provider, scope="tenant-a")
 
     assert provider.query_calls == 3
 
@@ -190,8 +214,8 @@ async def test_zero_entry_cache_always_calls_the_provider() -> None:
     provider = FakeEmbeddings()
     cache = EmbeddingCache(max_entries=0)
 
-    await cache.get_or_create("query", provider)
-    result = await cache.get_or_create("query", provider)
+    await cache.get_or_create("query", provider, scope="tenant-a")
+    result = await cache.get_or_create("query", provider, scope="tenant-a")
 
     assert provider.query_calls == 2
     assert result.cached is False
@@ -209,8 +233,8 @@ async def test_hybrid_encoder_records_the_embedding_call_only_when_not_cached() 
         embedding_timeout_seconds=1,
     )
 
-    first = await encoder.encode("error code")
-    second = await encoder.encode("error code")
+    first = await encoder.encode("error code", scope="tenant-a")
+    second = await encoder.encode("error code", scope="tenant-a")
 
     assert first.dense == (10.0, 0.0, 1.0)
     assert [call.operation for call in first.model_calls] == ["embedding"]
@@ -244,7 +268,7 @@ async def test_an_embedding_timeout_falls_back_to_a_sparse_only_query() -> None:
     )
 
     with collect_operations() as collector:
-        encoded = await encoder.encode("supported evidence")
+        encoded = await encoder.encode("supported evidence", scope="tenant-a")
 
     assert encoded.dense == ()
     assert encoded.sparse.indices
@@ -371,7 +395,7 @@ async def test_only_the_request_that_made_the_shared_embedding_call_reports_its_
 
     async def request() -> OperationCollector:
         with collect_operations() as collector:
-            await encoder.encode("shared question")
+            await encoder.encode("shared question", scope="tenant-a")
             return collector
 
     leader = asyncio.create_task(request())
@@ -400,7 +424,7 @@ async def test_a_follower_that_shared_nothing_records_no_reuse(leader_outcome: s
 
     async def request() -> OperationCollector:
         with collect_operations() as collector, contextlib.suppress(ProviderError):
-            await cache.get_or_create("query", provider)
+            await cache.get_or_create("query", provider, scope="tenant-a")
         return collector
 
     leader = asyncio.create_task(request())
@@ -430,6 +454,6 @@ async def test_encoding_without_a_request_collector_still_works() -> None:
         embedding_timeout_seconds=1,
     )
 
-    encoded = await encoder.encode("question")
+    encoded = await encoder.encode("question", scope="tenant-a")
 
     assert encoded.usage.total_tokens == 2

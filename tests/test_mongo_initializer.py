@@ -99,6 +99,7 @@ async def _start(database: _Database, *, trace_days: int, event_days: int) -> No
         cast(AsyncQdrantClient, object()),
         mongo=config,
         index=spec,
+        create_missing_index=False,
     )
     await initializer._ensure_mongo()
 

@@ -6,12 +6,14 @@ import asyncio
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from openai import AsyncOpenAI
 
 import container
 from container import create_container
+from db.initializer import DatabaseInitializer
 from db.vector_index import build_vector_index_spec
 from handlers.health import DependencyReadinessHandler
 from handlers.search import SearchHandler
@@ -324,6 +326,31 @@ async def test_construction_failure_logs_close_errors_and_reraises_the_original(
 
     assert closed == ["mongo"]
     assert _shutdown_failures(caplog) == 1
+
+
+@pytest.mark.parametrize(
+    ("environment", "creates"),
+    [(Environment.LOCAL, True), (Environment.TEST, False), (Environment.PRODUCTION, False)],
+)
+async def test_only_a_local_container_lets_startup_create_a_missing_index(
+    settings: Settings,
+    environment: Environment,
+    creates: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[bool] = []
+
+    def recording(*args: Any, create_missing_index: bool, **kwargs: Any) -> DatabaseInitializer:
+        requested.append(create_missing_index)
+        return DatabaseInitializer(*args, create_missing_index=create_missing_index, **kwargs)
+
+    monkeypatch.setattr(container, "DatabaseInitializer", recording)
+    external = settings.external.model_copy(update={"app_env": environment})
+
+    built = await create_container(settings.model_copy(update={"external": external}))
+    await built.close()
+
+    assert requested == [creates]
 
 
 async def test_built_query_handler_records_encoder_index_and_detector_versions(

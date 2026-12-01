@@ -83,7 +83,11 @@ By default the measure is the full UTF-8 byte length. A deployment with a verifi
 `o200k_base` mapping can measure ordinary-text tokens instead. The same charge applies to the
 document share and overall budget. An inflated stored count still limits admission.
 The document-share limit applies when at least two documents each have a seed that fits the
-overall budget. Setting `context.max_neighbors_per_seed` to zero skips neighbor lookups.
+overall budget. If the limit held passages back while budget remained, a second pass offers them
+again in rank order without the share limit, still within the overall budget and the seed and
+neighbor limits, so the share limit spreads the budget across documents without leaving it
+unused. Setting `context.max_neighbors_per_seed` to zero skips
+neighbor lookups.
 The seed estimates its stored count as one per four characters, rounded up. Reranker inputs and
 the rest of the generation prompt are outside this passage budget.
 
@@ -288,6 +292,7 @@ If the first run fails:
 | A smoke-test line shows `FAIL` | The key cannot use that model, or the model rejects the configured reasoning effort. Change the model, or remove it from `ai.reasoning_effort`. |
 | Startup reports that `adaptive_rag_chunks` uses the legacy layout | A collection from an older version has the alias name. Delete it (or the `qdrant-data` volume) and seed again. |
 | Startup reports that the alias points to another collection | The embedding model, dimension, sparse settings, or vector names changed. The seed script runs the same check, so delete the alias first (locally, deleting the `qdrant-data` volume also works), then seed again; it creates the new physical collection and points the alias at it. See [Retrieval index](#retrieval-index). |
+| Startup reports that the alias does not exist | Only `APP_ENV=local` creates an empty index. In any other environment, build the physical collection the message names and point the alias at it before starting the API. |
 | Every answer is `INSUFFICIENT_EVIDENCE` | The index is empty, or the request's tenant or roles do not match the seeded document. |
 
 ## Routes
@@ -363,9 +368,12 @@ Sparse vectors are BM25 term weights hashed into `vector_store.sparse.hash_space
 at query time, so the sparse vector configuration must request the IDF modifier.
 
 Startup validates the physical collection (dense size and distance, sparse vector name, IDF
-modifier) and attaches the alias only after validation. It fails when the alias targets another
-collection, or when a legacy collection uses the alias name. Both errors name the migration: reindex
-into the new physical collection, then switch the alias.
+modifier). With `APP_ENV=local` it creates a missing physical collection and attaches the alias
+only after validation. In any other environment a missing alias stops startup instead of leaving
+the API ready over an empty index; the indexer builds the collection and attaches the alias.
+Startup also fails when the alias targets another collection, or when a legacy collection uses the
+alias name. Both errors name the migration: reindex into the new physical collection, then switch
+the alias.
 
 ## Answers and conversational queries
 
@@ -397,6 +405,9 @@ and the accepted question to resolve references. Query-recovery variants are for
 Answers cite evidence with numbered markers such as `[1]` or `[1, 2]`. `citations` lists each cited
 passage once, numbered by first appearance. Markers that do not refer to verified evidence are
 removed. Setting `answers.inline_citations: false` removes all markers and returns no citations.
+The generator's own markers may separate labels with commas, semicolons or "and", or give a range
+such as `[E1-E3]`; the checks and the rendering read all of these the same way, and `E01` is `E1`.
+A range wider than the citation limit fails the citation check.
 
 With `policy.verify_answers` enabled, a draft with no letter or digit outside its markers, such as
 one holding only markers, punctuation or Markdown symbols, skips both judges. It cannot become a
@@ -413,23 +424,36 @@ chunks become the answer's sources. Judge quality still limits how well this cat
 plausible citation.
 
 Before delivery, MongoDB rechecks every packed passage from the selected answer, including
-uncited passages and the evidence inherited from history supplied to the detector or rewriter.
+uncited passages, and the evidence inherited from history. History is inherited only when it
+reached the answer: through an accepted rewrite, or through conversation facts in the prompts of
+an attempt that didn't isolate them. A question answered as asked starts a new chain of evidence,
+so its saved turn depends only on its own passages.
 If a passage is missing, loses eligibility, or changes its model-visible content,
 the API returns `INSUFFICIENT_EVIDENCE` with the literal question as unanswered and empty sources
 and citations. A conversation turn stores the abstention, and a `rag.evidence.withdrawn` event
 records the reason and the status that was selected. A final store failure remains an error.
 
-A failed request returns a JSON `error` code. `REQUEST_DEADLINE_EXCEEDED` (504) means the request
-or attempt deadline expired with no verified answer to return. `OPERATION_TIMEOUT` (504) means a
+A failed request returns a JSON `error` code. `REQUEST_DEADLINE_EXCEEDED` (504) means the attempt
+deadline expired before any strategy finished, or the request deadline expired during the final
+checks. When the attempt deadline expires after at least one strategy finished without a verified
+answer, the response is the standard abstention with `metadata.degraded` set and the last
+finished strategy in `metadata.strategy`. `OPERATION_TIMEOUT` (504) means a
 stage timer expired, or an upstream client's own timeout did: an OpenAI or Cohere call, a Qdrant
 request, or a MongoDB operation, including server selection. Any other provider or store failure
 is `SERVICE_UNAVAILABLE` (503), including a transient failure whose retry also failed or didn't
 fit and a Qdrant rate limit. `GET /health/ready` reports a failed or timed-out dependency as
 503.
-Partial answers end with a verification disclosure that lists the unanswered requirements.
+Partial answers end with a verification disclosure that lists the unanswered requirements. The
+completeness judge writes that list, and it reaches the caller unverified, so it is quoted only
+when each requirement is a run of consecutive words from the caller's own question, ignoring case
+and punctuation. A requirement that adds a number, a negation or any other word, or that comes
+only from the accepted rewrite, is not quoted.
+Otherwise the disclosure reads "I could not verify every part of this question from the available
+sources." and `unanswered_requirements` holds the literal question.
 `metadata.degraded` is true when the attempt deadline, a stage or client timeout, or an
 infrastructure failure ended the attempts and an earlier verified partial answer was returned
-instead.
+instead, or when the attempt deadline ended them after a finished strategy and the standard
+abstention was returned.
 
 Optional stages fall back instead of failing the request when they time out or their provider
 fails after its retry. A failed rewrite answers the literal question, a failed query embedding
@@ -444,8 +468,9 @@ the reason (`timeout`, `transient` or `failed`) and the strategy.
 
 The FastAPI lifespan owns all shared asynchronous clients. Startup concurrently initializes the
 two independent stores, creates missing MongoDB collections, ensures all MongoDB indexes and TTLs,
-creates the physical Qdrant collection, its payload indexes, and the alias when absent, and rejects
-an incompatible existing vector schema. A longer `mongodb.trace_retention_days` or
+ensures the Qdrant payload indexes, and rejects an incompatible existing vector schema. With
+`APP_ENV=local` it also creates the physical Qdrant collection and the alias when absent; in any
+other environment a missing alias stops startup. A longer `mongodb.trace_retention_days` or
 `telemetry_retention_days` is applied to the existing TTL index on the next startup with
 `collMod`, which needs a role beyond `readWrite` (such as `dbAdmin`) on the database. A shorter one
 stops startup, because lowering a TTL deletes stored records; apply it by hand with `collMod`.

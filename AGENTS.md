@@ -72,14 +72,19 @@ There is no separate build step. `docker compose up --build` builds and runs the
   from the winning attempt, including its model-visible content. Derive public sources and
   citations from that final read.
 - Authorize conversation pairs before either history-consuming stage. Recheck inherited evidence
-  with the winning attempt before delivery. Preserve the partial disclosure when saving a turn.
+  with the winning attempt before delivery. History is inherited when it reached the answer
+  (an accepted rewrite, or conversation facts the winning attempt used); a question answered as
+  asked inherits nothing. Preserve the partial disclosure when saving a turn, and never quote
+  judge-written requirement text the caller's question doesn't contain.
   Enriched conversation writes are on by default. Turn them off while an instance that can't read
   them is still running, and once they begin, roll back only to readers that accept both formats.
 - `scripts/seed_dummy_data.py` is the only vector writer, and it refuses to run unless
   `APP_ENV=local`. No file under `src/` writes Qdrant points or imports `scripts`
   (`tests/test_seed_boundary.py` enforces both). Don't add an ingestion or write route.
 - Production fails closed: an unset `APP_ENV` means production, and startup rejects placeholder or
-  weak secrets and plain-HTTP credentialed endpoints. Don't relax these checks.
+  weak secrets and plain-HTTP credentialed endpoints. Only `APP_ENV=local` creates a missing
+  Qdrant collection or alias; elsewhere a missing alias stops startup. Don't relax these checks.
+- Caches shared between requests are keyed by tenant. A cache hit is visible in traces.
 - Every new free-text trace field goes through `TelemetryService` redaction. Logs never contain
   request text, answers, secrets or rejected input. The JSON formatter writes exceptions as types
   and frame locations only (`utils/logging.py`), and settings errors never echo their input.

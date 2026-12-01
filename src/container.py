@@ -56,7 +56,13 @@ from services.retrieval import HybridRetriever, QueryRecoveryService, StrategyRe
 from services.telemetry import TelemetryService
 from services.understanding import QueryUnderstandingService
 from utils.errors import ConfigurationError
-from utils.settings import FollowupDetectorName, Settings, SparseEncoderName, TokenizerEncoding
+from utils.settings import (
+    Environment,
+    FollowupDetectorName,
+    Settings,
+    SparseEncoderName,
+    TokenizerEncoding,
+)
 
 logger = logging.getLogger(__name__)
 _RESOURCE_CLOSE_TIMEOUT_SECONDS = 5.0
@@ -201,6 +207,7 @@ def _compose(
             clients.qdrant,
             mongo=settings.mongodb,
             index=index,
+            create_missing_index=settings.external.app_env is Environment.LOCAL,
         ),
         external_resources=tuple(resources),
     )

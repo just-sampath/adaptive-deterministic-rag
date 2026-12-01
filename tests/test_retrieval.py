@@ -267,6 +267,33 @@ async def test_plan_breadth_reaches_the_vector_store(identity: Identity) -> None
     assert vector_store.last_query.text == "answer"
 
 
+async def test_cached_query_embeddings_are_shared_only_within_the_callers_tenant(
+    identity: Identity,
+) -> None:
+    embeddings = FakeEmbeddings()
+    retriever = HybridRetriever(
+        encoder=HybridQueryEncoder(
+            dense=embeddings,
+            sparse=Bm25SparseEncoder(SparseConfig()),
+            cache=EmbeddingCache(max_entries=4),
+            embedding_timeout_seconds=1,
+        ),
+        vector_store=FakeVectorSearch(),
+        repository=FakeRepository(),
+        config=RetrievalConfig(),
+        retrieval_timeout_seconds=1,
+    )
+    colleague = identity.model_copy(update={"user_id": "user-b"})
+    other_tenant = identity.model_copy(update={"tenant_id": "tenant-b"})
+    plan = RetrievalPlan(dense_k=1, sparse_k=0, candidate_k=1)
+
+    for caller in (identity, colleague, other_tenant):
+        await retriever.retrieve(query="answer", identity=caller, filters={}, plan=plan)
+
+    # Tenant A embeds once and its colleague reuses it; tenant B gets its own call.
+    assert embeddings.query_calls == 2
+
+
 async def test_decomposed_queries_have_their_own_budget() -> None:
     model = FakeTextModel()
     model.queue(

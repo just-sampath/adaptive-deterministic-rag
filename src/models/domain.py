@@ -706,6 +706,8 @@ class VerifiedAnswer:
     strategy: RetrievalStrategy
     generation_repaired: bool
     answered_requirements: int = 0
+    # Counted from the verdict; unanswered_requirements can fall back to the literal question.
+    missing_requirements: int = 0
     evidence_refs: dict[str, EvidenceRef] = field(default_factory=dict)
 
 

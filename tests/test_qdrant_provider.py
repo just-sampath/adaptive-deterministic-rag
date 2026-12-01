@@ -316,6 +316,39 @@ async def test_initializer_creates_physical_collection_alias_and_idf_indexes() -
     await client.close()
 
 
+@pytest.mark.parametrize("physical_exists", [False, True], ids=["nothing", "unaliased-collection"])
+async def test_initializer_outside_local_requires_the_alias_and_creates_nothing(
+    physical_exists: bool,
+) -> None:
+    client = AsyncQdrantClient(location=":memory:")
+    spec = _spec()
+    if physical_exists:
+        await _create_collection(client, spec.physical_collection, dimension=3, idf=True)
+
+    with pytest.raises(ProviderResponseError, match=f"alias {spec.alias} does not exist"):
+        await _initializer(client, spec, create_missing=False)._ensure_qdrant()
+
+    assert (await client.get_aliases()).aliases == []
+    collections = {item.name for item in (await client.get_collections()).collections}
+    assert collections == ({spec.physical_collection} if physical_exists else set())
+    await client.close()
+
+
+async def test_initializer_outside_local_accepts_an_alias_the_indexer_attached() -> None:
+    client = AsyncQdrantClient(location=":memory:")
+    spec = _spec()
+    await _create_collection(client, spec.physical_collection, dimension=3, idf=True)
+    await client.update_collection_aliases([_alias(spec.physical_collection, spec.alias)])
+
+    await _initializer(client, spec, create_missing=False)._ensure_qdrant()
+
+    aliases = await client.get_aliases()
+    assert [(item.alias_name, item.collection_name) for item in aliases.aliases] == [
+        (spec.alias, spec.physical_collection)
+    ]
+    await client.close()
+
+
 async def test_initializer_rejects_alias_that_points_at_another_collection() -> None:
     client = AsyncQdrantClient(location=":memory:")
     spec = _spec()
@@ -491,9 +524,13 @@ def test_physical_collection_name_changes_with_each_layout_input(change: dict[st
     assert _physical_collection(**change) != _physical_collection()
 
 
-def _initializer(client: AsyncQdrantClient, spec: VectorIndexSpec) -> DatabaseInitializer:
+def _initializer(
+    client: AsyncQdrantClient, spec: VectorIndexSpec, *, create_missing: bool = True
+) -> DatabaseInitializer:
     mongo = cast(AsyncMongoClient[dict[str, Any]], object())
-    return DatabaseInitializer(mongo, client, mongo=MongoConfig(), index=spec)
+    return DatabaseInitializer(
+        mongo, client, mongo=MongoConfig(), index=spec, create_missing_index=create_missing
+    )
 
 
 async def _create_collection(

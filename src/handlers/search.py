@@ -64,7 +64,12 @@ from services.retrieval import (
 from services.telemetry import TelemetryService
 from services.understanding import QueryUnderstandingService
 from utils.errors import InfrastructureError, RequestDeadlineExceededError
-from utils.prompts import PROMPT_VERSIONS, STANDARD_ABSTENTION, VERIFICATION_PROMPT_VERSIONS
+from utils.prompts import (
+    PROMPT_VERSIONS,
+    STANDARD_ABSTENTION,
+    UNVERIFIED_PARTS_DISCLOSURE,
+    VERIFICATION_PROMPT_VERSIONS,
+)
 from utils.request_context import (
     collect_operations,
     current_operations,
@@ -205,10 +210,14 @@ class SearchHandler:
         self, record: _RequestRecord, terminal: TerminalResult, request: QueryRequest
     ) -> _Outcome:
         refs = terminal.evidence_refs
+        question = request.message
         if terminal.status is ResultStatus.INSUFFICIENT_EVIDENCE:
-            return _Outcome(terminal, (), self._present(terminal, {}), ())
+            return _Outcome(terminal, (), self._present(terminal, {}, question=question), ())
 
-        required = tuple(dict.fromkeys((*refs.values(), *record.history_refs)))
+        # Earlier turns become dependencies only when they reached this answer. A question
+        # answered as asked, without conversation facts, starts a new chain of evidence.
+        inherited = record.history_refs if self._history_shaped(record.state, terminal) else ()
+        required = tuple(dict.fromkeys((*refs.values(), *inherited)))
         chunk_ids = list(dict.fromkeys(ref.chunk_id for ref in required))
         current = await self._documents.hydrate_authorized_chunks(chunk_ids, record.identity)
         for ref in required:
@@ -219,7 +228,24 @@ class SearchHandler:
         evidence = {label: current[ref.chunk_id] for label, ref in refs.items()}
         sources = sources_from_chunks([current[key] for key in terminal.verified_chunk_ids])
         saved_refs = required if 0 < len(required) <= self._history_ref_limit else None
-        return _Outcome(terminal, sources, self._present(terminal, evidence), saved_refs)
+        presented = self._present(terminal, evidence, question=question)
+        return _Outcome(terminal, sources, presented, saved_refs)
+
+    def _history_shaped(self, state: RagState | None, terminal: TerminalResult) -> bool:
+        """Whether earlier turns reached the selected answer.
+
+        They do through an accepted rewrite, which every stage receives, or through conversation
+        facts in the prompts of an attempt that didn't isolate them. Follow-up detection alone
+        only chooses between those paths and the literal question.
+        """
+
+        if state is None:
+            return False
+        if state.query.rewritten:
+            return True
+        if not state.query.relevant_conversation_context or terminal.strategy is None:
+            return False
+        return not self._strategies.get(terminal.strategy).isolate_conversation
 
     def _withdraw(
         self, record: _RequestRecord, terminal: TerminalResult, request: QueryRequest, reason: str
@@ -237,7 +263,7 @@ class SearchHandler:
             },
         )
         abstention = _abstain(request.message, terminal.strategy, terminal.generation_repaired)
-        return _Outcome(abstention, (), self._present(abstention, {}), ())
+        return _Outcome(abstention, (), self._present(abstention, {}, question=request.message), ())
 
     async def _answer(
         self,
@@ -260,7 +286,9 @@ class SearchHandler:
         except (TimeoutError, InfrastructureError) as exc:
             if attempts.expired():
                 record.error_code = _DEADLINE_CODE
-                salvaged = self._partial_result(record.state, degraded=True)
+                salvaged = self._partial_result(
+                    record.state, degraded=True
+                ) or _deadline_abstention(record.state)
                 if salvaged is None:
                     raise RequestDeadlineExceededError(
                         "The RAG request exceeded its global deadline"
@@ -327,7 +355,9 @@ class SearchHandler:
             ),
         )
 
-    def _present(self, terminal: TerminalResult, evidence: Mapping[str, Chunk]) -> RenderedAnswer:
+    def _present(
+        self, terminal: TerminalResult, evidence: Mapping[str, Chunk], *, question: str
+    ) -> RenderedAnswer:
         """Render citations first; the partial-answer disclosure is appended afterwards."""
 
         rendered = self._citations.render(
@@ -337,6 +367,9 @@ class SearchHandler:
         )
         if terminal.status is not ResultStatus.VERIFIED_PARTIAL:
             return rendered
+        if terminal.unanswered_requirements == (question,):
+            # The judge's requirement text didn't use the caller's words, so none is quoted.
+            return rendered.with_disclosure(UNVERIFIED_PARTS_DISCLOSURE)
         disclosure = (
             "I could not verify from the available sources: "
             + "; ".join(terminal.unanswered_requirements)
@@ -844,7 +877,9 @@ def _last_hypothesis(state: RagState) -> RetryHypothesis:
     return RetryHypothesis.UNCLASSIFIED
 
 
-def _abstain(question: str, strategy: RetrievalStrategy | None, repaired: bool) -> TerminalResult:
+def _abstain(
+    question: str, strategy: RetrievalStrategy | None, repaired: bool, *, degraded: bool = False
+) -> TerminalResult:
     return TerminalResult(
         status=ResultStatus.INSUFFICIENT_EVIDENCE,
         answer=STANDARD_ABSTENTION,
@@ -852,6 +887,24 @@ def _abstain(question: str, strategy: RetrievalStrategy | None, repaired: bool) 
         unanswered_requirements=(question,),
         strategy=strategy,
         generation_repaired=repaired,
+        degraded=degraded,
+    )
+
+
+def _deadline_abstention(state: RagState | None) -> TerminalResult | None:
+    """Abstain when the attempt deadline ends a request whose finished tries verified nothing.
+
+    The result names the last strategy that finished, not the one the deadline interrupted.
+    Without a finished try the deadline stays an error.
+    """
+
+    if state is None or not state.attempts:
+        return None
+    return _abstain(
+        state.query.literal_question,
+        state.attempts[-1].strategy,
+        bool(state.generation_repairs_used),
+        degraded=True,
     )
 
 

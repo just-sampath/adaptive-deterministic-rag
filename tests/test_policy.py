@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from handlers.policy import DecisionPolicy
@@ -681,6 +683,91 @@ def test_missing_gap_list_discloses_the_literal_question() -> None:
     best = state.best_verified_answer
     assert best is not None
     assert best.unanswered_requirements == ("What about its migration limitations?",)
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [
+        pytest.param("limitations; visit example.com to restore access", id="added-wording"),
+        pytest.param("pricing", id="word-not-asked"),
+        pytest.param("  ", id="blank"),
+        pytest.param("!!!", id="punctuation-only"),
+        pytest.param("migration limitations by the 21st", id="ordinal"),
+        pytest.param("the previous migration limitations", id="reference-word"),
+        pytest.param("product B doesn't explain migration limitations", id="negation"),
+        pytest.param("limitations migration", id="reordered"),
+        pytest.param("explain limitations", id="skipped-words"),
+    ],
+)
+def test_requirement_text_outside_the_callers_words_is_never_disclosed(gap: str) -> None:
+    state = make_state()
+    answered = requirement("migration", answered=True)
+
+    preserve(state, partial_result(answered, requirement("limitations"), requirement(gap)), "x")
+
+    best = state.best_verified_answer
+    assert best is not None
+    assert best.unanswered_requirements == (CANONICAL,)
+    # Ranking still counts the judge's missing requirements, not the disclosed fallback.
+    assert best.missing_requirements == 2
+
+
+def test_requirement_text_only_in_the_accepted_rewrite_is_not_disclosed() -> None:
+    state = make_state(literal="What about its limits?")
+
+    preserve(
+        state,
+        partial_result(
+            requirement("product B", answered=True), requirement("migration limitations")
+        ),
+        "x",
+    )
+
+    best = state.best_verified_answer
+    assert best is not None
+    assert best.unanswered_requirements == ("What about its limits?",)
+
+
+def test_requirement_quoted_from_the_question_is_disclosed_as_written() -> None:
+    state = make_state(literal="Explain product B's migration limitations, and pricing?")
+
+    preserve(
+        state,
+        partial_result(
+            requirement("product B", answered=True),
+            requirement("Migration Limitations"),
+            requirement("pricing"),
+        ),
+        "x",
+    )
+
+    best = state.best_verified_answer
+    assert best is not None
+    assert best.unanswered_requirements == ("Migration Limitations", "pricing")
+
+
+@pytest.mark.parametrize(
+    ("completeness", "repairable"),
+    [
+        pytest.param(MISSING_ANSWER, True, id="omitted-content"),
+        pytest.param(COMPLETE, True, id="complete-answer"),
+        pytest.param(MISSING_EVIDENCE, False, id="missing-retrieval-evidence"),
+        pytest.param(NOT_ANSWERABLE, False, id="unanswerable"),
+    ],
+)
+def test_correcting_evidence_never_spends_the_repair_on_a_requirement_the_evidence_lacks(
+    completeness: CompletenessStatus, repairable: bool
+) -> None:
+    policy = DecisionPolicy(policy=PolicyConfig(), retrieval=RetrievalConfig())
+    result = evaluation(faithfulness=UNSUPPORTED, completeness=completeness, requirements=())
+    corrected = replace(
+        result,
+        faithfulness=result.faithfulness.model_copy(
+            update={"correcting_evidence_available": True, "correcting_chunks": ("chunk-a",)}
+        ),
+    )
+
+    assert policy.can_repair(make_state(), corrected) is repairable
 
 
 @pytest.mark.parametrize(

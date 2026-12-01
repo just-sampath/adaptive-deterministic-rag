@@ -18,7 +18,11 @@ from utils.settings import RetryConfig
 
 
 class EmbeddingCache:
-    """Bounded LRU embedding cache where concurrent identical misses share one provider call."""
+    """Bounded LRU embedding cache where concurrent identical misses share one provider call.
+
+    Entries and in-flight calls are keyed by scope as well as text. A hit shows in the trace as a
+    missing embedding call, so a shared entry would tell one tenant what another recently asked.
+    """
 
     def __init__(self, max_entries: int, *, retry: RetryConfig = NO_RETRY) -> None:
         self._max_entries = max_entries
@@ -26,10 +30,12 @@ class EmbeddingCache:
         self._values: OrderedDict[str, EmbeddingResult] = OrderedDict()
         self._inflight: dict[str, asyncio.Future[EmbeddingResult]] = {}
 
-    async def get_or_create(self, text: str, provider: EmbeddingProvider) -> EmbeddingResult:
+    async def get_or_create(
+        self, text: str, provider: EmbeddingProvider, *, scope: str
+    ) -> EmbeddingResult:
         if self._max_entries == 0:
             return await self._load(text, provider)
-        key = _cache_key(provider.fingerprint, text)
+        key = _cache_key(provider.fingerprint, scope, text)
         while True:
             cached = self._values.get(key)
             if cached is not None:
@@ -131,11 +137,11 @@ class HybridQueryEncoder:
     def requires_idf_modifier(self) -> bool:
         return self._sparse.requires_idf_modifier
 
-    async def encode(self, text: str) -> EncodedQuery:
+    async def encode(self, text: str, *, scope: str) -> EncodedQuery:
         sparse = self._sparse.encode_query(text)
         try:
             async with stage_timeout(self._embedding_timeout_seconds):
-                embedding = await self._cache.get_or_create(text, self._dense)
+                embedding = await self._cache.get_or_create(text, self._dense, scope=scope)
         except FALLBACK_ERRORS as error:
             # Dense search is optional: an empty dense vector searches with the sparse terms alone.
             record_fallback("embedding", error)
@@ -159,9 +165,9 @@ def _embedding_call(embedding: EmbeddingResult) -> ModelCallTrace:
     )
 
 
-def _cache_key(fingerprint: str, text: str) -> str:
+def _cache_key(fingerprint: str, scope: str, text: str) -> str:
     normalized = " ".join(text.split())
-    return hashlib.sha256(f"{fingerprint}\x00{normalized}".encode()).hexdigest()
+    return hashlib.sha256(f"{fingerprint}\x00{scope}\x00{normalized}".encode()).hexdigest()
 
 
 def _cache_hit(result: EmbeddingResult) -> EmbeddingResult:

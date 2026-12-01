@@ -223,6 +223,8 @@ async def seed_dummy_data(
             qdrant_client,
             mongo=settings.mongodb,
             index=index,
+            # The seed refuses to run outside APP_ENV=local, where the index may be created.
+            create_missing_index=True,
         ).ensure_ready()
         return await seed_fixture(
             mongo_client[settings.mongodb.database],

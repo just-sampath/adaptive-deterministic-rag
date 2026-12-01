@@ -91,7 +91,9 @@ def _evaluator(model: TextModel) -> OnlineEvaluator:
         ("Tea [E2]. Coffee [E1].", [(1, ("E1",)), (2, ("E2",))], False, False),
         ("Both [E1, E2].", [(1, ("E1",))], False, False),
         ("Both [E1, E9].", [(1, ("E1", "E9"))], False, False),
-        ("Tea [E1].", [(1, ("E1", "E1"))], False, False),
+        # A judge that repeats a label still supports exactly the claimed passage.
+        ("Tea [E1].", [(1, ("E1", "E1"))], False, True),
+        ("Both [E1, E2].", [(1, ("E1", "E1"))], False, False),
         ("Tea [E1]. Coffee [E2].", [(1, ("E1",))], False, False),
         ("Tea [E1].", [(1, ("E1",)), (1, ("E1",))], False, False),
         ("Tea [E1].", [(2, ("E1",))], False, False),
@@ -151,7 +153,14 @@ async def test_location_and_label_coverage(
         query=QUERY, answer=answer, context=context, occurrences=rows
     )
     assert result.faithfulness.passed is passes
-    assert result.faithfulness.verified_sources == ((CHUNK_ID, second.id) if passes else ())
+    if passes:
+        chunk_ids = {"E1": CHUNK_ID, "E2": second.id}
+        labels = (label for row in rows for label in row.claimed_labels)
+        assert result.faithfulness.verified_sources == tuple(
+            dict.fromkeys(chunk_ids[label] for label in labels)
+        )
+    else:
+        assert result.faithfulness.verified_sources == ()
     assert "untrusted model text" not in result.faithfulness.model_dump_json()
 
 

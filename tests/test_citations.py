@@ -246,6 +246,69 @@ def test_occurrences_use_the_rendering_grammar_in_reading_order() -> None:
 
 
 @pytest.mark.parametrize(
+    ("marker", "labels", "rendered"),
+    [
+        ("[E1; E2]", ("E1", "E2"), "[1, 2]"),
+        ("[E2 and E1]", ("E2", "E1"), "[1, 2]"),
+        ("[E1, and E3]", ("E1", "E3"), "[1, 2]"),
+        ("[E1-E3]", ("E1", "E2", "E3"), "[1, 2, 3]"),
+        ("[E3 \N{EN DASH} E1]", ("E1", "E2", "E3"), "[1, 2, 3]"),
+        ("[E01, E02-E03]", ("E1", "E2", "E3"), "[1, 2, 3]"),
+    ],
+    ids=["semicolon", "and", "comma-and", "range", "reversed-en-dash-range", "leading-zeros"],
+)
+def test_other_label_list_spellings_are_markers(
+    marker: str, labels: tuple[str, ...], rendered: str
+) -> None:
+    answer = f"Fact {marker}."
+    evidence = {f"E{number}": _chunk(f"chunk-{number}") for number in (1, 2, 3)}
+
+    rows = citation_occurrences(answer)
+    result = CitationRenderer(inline=True).render(
+        answer, evidence=evidence, verified_chunk_ids={f"chunk-{n}" for n in (1, 2, 3)}
+    )
+
+    assert rows is not None and [row.claimed_labels for row in rows] == [labels]
+    assert result.text == f"Fact {rendered}."
+    assert CitationRenderer(inline=True).without_markers(answer) == "Fact."
+
+
+def test_a_range_past_the_occurrence_limit_is_rejected() -> None:
+    assert citation_occurrences(f"Fact [E1-E{MAX_CITATION_OCCURRENCES}].") is not None
+    assert citation_occurrences(f"Fact [E1-E{MAX_CITATION_OCCURRENCES + 1}].") is None
+    assert citation_occurrences("Fact [E1-E999999999].") is None
+
+
+_LONG = "9" * 4301
+
+
+@pytest.mark.parametrize(
+    ("marker", "claimed"),
+    [
+        (f"[E1-E{_LONG}]", None),
+        (f"[E{_LONG}-E1]", None),
+        (f"[E{_LONG}]", [(f"E{_LONG}",)]),
+    ],
+    ids=["long-upper-bound", "long-lower-bound", "long-single-label"],
+)
+def test_a_label_too_long_for_any_passage_cites_nothing(
+    marker: str, claimed: list[tuple[str, ...]] | None
+) -> None:
+    answer = f"Fact {marker}."
+    renderer = CitationRenderer(inline=True)
+
+    rows = citation_occurrences(answer)
+    result = renderer.render(
+        answer, evidence={"E1": _chunk("chunk-1")}, verified_chunk_ids={"chunk-1"}
+    )
+
+    assert (None if rows is None else [row.claimed_labels for row in rows]) == claimed
+    assert result.text == "Fact."
+    assert result.citations == ()
+    assert renderer.without_markers(answer) == "Fact."
+
+
+@pytest.mark.parametrize(
     ("answer", "accepted"),
     [
         (" [E1]" * MAX_CITATION_OCCURRENCES, True),

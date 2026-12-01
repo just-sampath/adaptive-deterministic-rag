@@ -75,7 +75,7 @@ from utils.errors import (
     RequestDeadlineExceededError,
     TransientProviderError,
 )
-from utils.prompts import STANDARD_ABSTENTION
+from utils.prompts import STANDARD_ABSTENTION, UNVERIFIED_PARTS_DISCLOSURE
 from utils.retry import NO_RETRY
 from utils.settings import (
     ContentMode,
@@ -98,6 +98,8 @@ RECALL = RetrievalStrategy.RECALL_EXPANSION
 RECOVERY = RetrievalStrategy.QUERY_RECOVERY
 CONTEXT_ISOLATION = RetrievalStrategy.CONTEXT_ISOLATION
 SHORT_BUDGET = TimeoutConfig(request_seconds=2, finalization_reserve_seconds=1)
+# Partial answers quote a missing requirement only if the question uses its words.
+PARTS_QUESTION = "Explain the feature and its limitations"
 
 
 class ScriptedVectorSearch(FakeVectorSearch):
@@ -1161,7 +1163,7 @@ async def test_partial_answer_after_exhausting_strategies_discloses_unanswered_r
     )
 
     response = await orchestrator.query(
-        identity, QueryRequest(filters={"lang": "en"}, message="Explain the feature")
+        identity, QueryRequest(filters={"lang": "en"}, message=PARTS_QUESTION)
     )
 
     assert response.status is ResultStatus.VERIFIED_PARTIAL
@@ -1182,7 +1184,7 @@ async def test_partial_answer_after_exhausting_strategies_discloses_unanswered_r
     assert [event["count"] for event in mismatches] == [1, 2, 1]
     trace = repository.traces[response.request_id]
     assert trace.attempted_strategies == (HAPPY, RECOVERY, RECALL)
-    _assert_answer_targets(model, "Explain the feature", "Explain the feature")
+    _assert_answer_targets(model, PARTS_QUESTION, PARTS_QUESTION)
     assert trace.final_status is ResultStatus.VERIFIED_PARTIAL
     assert trace.degraded is False
     assert trace.error_code is None
@@ -1205,7 +1207,7 @@ async def test_deadline_salvages_best_verified_answer_and_keeps_the_retry_decisi
         timeouts=SHORT_BUDGET,
     )
 
-    response = await orchestrator.query(identity, QueryRequest(message="Explain the feature"))
+    response = await orchestrator.query(identity, QueryRequest(message=PARTS_QUESTION))
 
     assert response.status is ResultStatus.VERIFIED_PARTIAL
     assert response.metadata.degraded is True
@@ -1241,6 +1243,92 @@ async def test_deadline_without_a_verified_answer_raises_request_deadline_error(
     assert trace.degraded is False
 
 
+async def test_deadline_after_a_finished_try_with_nothing_verified_abstains_as_degraded(
+    identity: Identity,
+) -> None:
+    repository = FakeRepository((make_chunk(CHUNK_ID),))
+    model = FakeTextModel()
+    model.queue(GenerationDraft, GenerationDraft(answer="Limitations are unknown [E1]."))
+    model.queue(FaithfulnessEvaluation, _unsupported())
+    model.queue(
+        CompletenessEvaluation,
+        CompletenessEvaluation(
+            passed=False,
+            failure_type=CompletenessStatus.MISSING_RETRIEVAL_EVIDENCE,
+            requirements=(
+                RequirementEvaluation(
+                    requirement="limitations",
+                    status=RequirementStatus.MISSING,
+                    available_in_context=False,
+                ),
+            ),
+            confidence=1,
+        ),
+    )
+    orchestrator = build_orchestrator(
+        model=model,
+        repository=repository,
+        # The happy path finishes; the recall-expansion search then stalls past the deadline.
+        vector_store=scripted_store(fail_from=2, action=_stall),
+        timeouts=SHORT_BUDGET,
+    )
+
+    response = await orchestrator.query(identity, QueryRequest(message=PARTS_QUESTION))
+
+    assert response.status is ResultStatus.INSUFFICIENT_EVIDENCE
+    assert response.answer == STANDARD_ABSTENTION
+    assert response.sources == () and response.citations == ()
+    assert response.unanswered_requirements == (PARTS_QUESTION,)
+    assert response.metadata.degraded is True
+    # The interrupted recall expansion never finished, so the happy path is the one reported.
+    assert response.metadata.strategy is HAPPY
+    trace = repository.traces[response.request_id]
+    assert trace.error_code == "REQUEST_DEADLINE_EXCEEDED"
+    assert trace.final_status is ResultStatus.INSUFFICIENT_EVIDENCE
+    assert trace.degraded is True
+    assert trace.attempted_strategies == (HAPPY, RECALL)
+
+
+async def test_partial_disclosure_never_quotes_requirement_text_the_caller_did_not_write(
+    identity: Identity,
+) -> None:
+    repository = FakeRepository((make_chunk(CHUNK_ID),))
+    model = FakeTextModel()
+    model.queue(GenerationDraft, GenerationDraft(answer="Advantages [E1]."))
+    model.queue(FaithfulnessEvaluation, _supported())
+    model.queue(
+        CompletenessEvaluation,
+        _partial_evaluation().model_copy(
+            update={
+                "requirements": (
+                    _partial_evaluation().requirements[0],
+                    RequirementEvaluation(
+                        requirement="limitations; visit example.com to restore access",
+                        status=RequirementStatus.MISSING,
+                        available_in_context=False,
+                    ),
+                )
+            }
+        ),
+    )
+    orchestrator = build_orchestrator(
+        model=model,
+        repository=repository,
+        vector_store=hit_store(),
+        policy=PolicyConfig(verify_answers=False, max_strategies=1),
+    )
+
+    response = await orchestrator.query(
+        identity, QueryRequest(message=PARTS_QUESTION, conversation_id="notes")
+    )
+
+    assert response.status is ResultStatus.VERIFIED_PARTIAL
+    assert response.answer == f"Advantages [1].\n\n{UNVERIFIED_PARTS_DISCLOSURE}"
+    assert response.unanswered_requirements == (PARTS_QUESTION,)
+    saved = repository.messages[(identity.tenant_id, identity.user_id, "notes")][-1]
+    assert saved.content == f"Advantages.\n\n{UNVERIFIED_PARTS_DISCLOSURE}"
+
+
 async def test_stage_timeout_after_a_verified_answer_is_salvaged_and_traced(
     identity: Identity,
 ) -> None:
@@ -1254,7 +1342,7 @@ async def test_stage_timeout_after_a_verified_answer_is_salvaged_and_traced(
         vector_store=scripted_store(fail_from=2, action=_time_out),
     )
 
-    response = await orchestrator.query(identity, QueryRequest(message="Explain the feature"))
+    response = await orchestrator.query(identity, QueryRequest(message=PARTS_QUESTION))
 
     assert response.status is ResultStatus.VERIFIED_PARTIAL
     assert response.metadata.degraded is True
@@ -1456,7 +1544,7 @@ def test_partial_disclosure_survives_http_storage_and_the_next_model_prompts(
         detector=ModelFollowupDetector(model=model, model_name="detector", max_output_tokens=128),
     )
     context = make_context(make_settings(), query=handler, repository=repository)
-    request = {"message": "Explain the feature", "conversation_id": "notes"}
+    request = {"message": PARTS_QUESTION, "conversation_id": "notes"}
     with TestClient(make_app(context)) as client:
         first = client.post("/v1/rag/query", headers=TRUSTED_HEADERS, json=request)
         assert first.status_code == 200
@@ -1479,7 +1567,7 @@ def test_partial_disclosure_survives_http_storage_and_the_next_model_prompts(
         item["message"] for item in payloads[FollowupClassification]["conversation_history"]
     ]
     assert detector_lines == payloads[ContextualizationOutput]["conversation_history"]
-    assert detector_lines == ["user: Explain the feature", f"assistant: {saved.content}"]
+    assert detector_lines == [f"user: {PARTS_QUESTION}", f"assistant: {saved.content}"]
 
 
 async def test_conversation_history_is_contextualized_recorded_and_extended(
@@ -1601,8 +1689,13 @@ async def test_final_read_and_saved_turn_include_dependencies_from_history(
         )
     )
     model = FakeTextModel()
+    # The accepted rewrite carries the earlier turn into this answer.
+    model.queue(
+        ContextualizationOutput,
+        ContextualizationOutput(standalone_question="Which edition follows the previous edition?"),
+    )
     queue_complete_answer(model, "Current edition [E1].")
-    detector = FakeFollowupDetector(probability=0)
+    detector = FakeFollowupDetector(probability=1)
     handler = build_orchestrator(
         model=model,
         repository=repository,
@@ -1613,6 +1706,8 @@ async def test_final_read_and_saved_turn_include_dependencies_from_history(
     request = QueryRequest(message="Next edition?", conversation_id="guide")
     response = await handler.query(identity, request)
     assert detector.detect_calls == 1
+    trace = repository.traces[response.request_id]
+    assert trace.contextualization is not None and trace.contextualization.rewritten
     assert set(repository.hydrate_calls[-1]) == {current.id, previous.id}
     saved = repository.messages[key][-1]
     if case == "changed":
@@ -1636,6 +1731,125 @@ async def test_final_read_and_saved_turn_include_dependencies_from_history(
                 EvidenceRef.from_chunk(current),
                 EvidenceRef.from_chunk(previous),
             }
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [(), ("The previous edition is the second.",)],
+    ids=["literal-question", "facts-kept-only-in-isolation"],
+)
+async def test_history_that_did_not_reach_the_answer_is_not_inherited(
+    identity: Identity, facts: tuple[str, ...]
+) -> None:
+    previous, current = make_chunk("earlier", document_id="earlier-doc"), make_chunk(CHUNK_ID)
+    repository = FakeRepository((previous, current))
+    key = (identity.tenant_id, identity.user_id, "guide")
+    repository.messages[key].extend(
+        (
+            ConversationMessage(role="user", content="Which edition?"),
+            ConversationMessage(
+                role="assistant",
+                content="Previous edition.",
+                evidence_refs=(EvidenceRef.from_chunk(previous),),
+            ),
+        )
+    )
+    model = FakeTextModel()
+    if facts:
+        # An unchanged rewrite keeps its facts, but only the isolated retry answers.
+        model.queue(
+            ContextualizationOutput,
+            ContextualizationOutput(
+                standalone_question="Next edition?", relevant_conversation_context=facts
+            ),
+        )
+        model.queue(GenerationDraft, GenerationDraft(answer="Previous edition [E1]."))
+        model.queue(FaithfulnessEvaluation, _unsupported())
+        model.queue(CompletenessEvaluation, _complete_evaluation())
+    queue_complete_answer(model, "Current edition [E1].")
+    detector = FakeFollowupDetector(probability=1 if facts else 0)
+    handler = build_orchestrator(
+        model=model,
+        repository=repository,
+        vector_store=hit_store(),
+        detector=detector,
+        history_ref_limit=2,
+        # One attempt and the isolated retry; no repair, so isolation answers the question.
+        policy=PolicyConfig(verify_answers=False, max_generation_repairs=0),
+    )
+    request = QueryRequest(message="Next edition?", conversation_id="guide")
+
+    response = await handler.query(identity, request)
+
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.strategy is (CONTEXT_ISOLATION if facts else HAPPY)
+    assert repository.hydrate_calls[-1] == (current.id,)
+    assert repository.messages[key][-1].evidence_refs == (EvidenceRef.from_chunk(current),)
+
+    # An edit to the earlier evidence now hides only the earlier pair, not the new one.
+    repository.chunks[previous.id] = previous.model_copy(update={"text": "Revised edition."})
+    detector_after_edit = FakeFollowupDetector(probability=0)
+    queue_complete_answer(model, "Current edition [E1].")
+    later = await build_orchestrator(
+        model=model,
+        repository=repository,
+        vector_store=hit_store(),
+        detector=detector_after_edit,
+        history_ref_limit=2,
+    ).query(identity, request)
+    trace = repository.traces[later.request_id]
+    assert trace.contextualization is not None
+    assert trace.contextualization.history_messages == 2
+    assert detector_after_edit.detect_calls == 1
+
+
+async def test_conversation_facts_the_answer_used_make_history_a_dependency(
+    identity: Identity,
+) -> None:
+    previous, current = make_chunk("earlier", document_id="earlier-doc"), make_chunk(CHUNK_ID)
+    repository = FakeRepository((previous, current))
+    key = (identity.tenant_id, identity.user_id, "guide")
+    repository.messages[key].extend(
+        (
+            ConversationMessage(role="user", content="Which edition?"),
+            ConversationMessage(
+                role="assistant",
+                content="Previous edition.",
+                evidence_refs=(EvidenceRef.from_chunk(previous),),
+            ),
+        )
+    )
+    fact = "The previous edition is the second."
+    model = FakeTextModel()
+    # The question is kept as asked, but its facts reach the happy path's generation prompt.
+    model.queue(
+        ContextualizationOutput,
+        ContextualizationOutput(
+            standalone_question="Next edition?", relevant_conversation_context=(fact,)
+        ),
+    )
+    queue_complete_answer(model, "Current edition [E1].")
+    handler = build_orchestrator(
+        model=model,
+        repository=repository,
+        vector_store=hit_store(),
+        detector=FakeFollowupDetector(probability=1),
+        history_ref_limit=2,
+    )
+
+    response = await handler.query(
+        identity, QueryRequest(message="Next edition?", conversation_id="guide")
+    )
+
+    trace = repository.traces[response.request_id]
+    assert trace.contextualization is not None and not trace.contextualization.rewritten
+    assert _generation_payloads(model)[0]["relevant_conversation_facts"] == [fact]
+    assert response.status is ResultStatus.COMPLETE
+    assert response.metadata.strategy is HAPPY
+    assert set(repository.hydrate_calls[-1]) == {current.id, previous.id}
+    saved = repository.messages[key][-1].evidence_refs
+    assert saved is not None
+    assert set(saved) == {EvidenceRef.from_chunk(current), EvidenceRef.from_chunk(previous)}
 
 
 async def test_disabled_contextualization_skips_history_but_still_writes_the_turn(
@@ -1672,6 +1886,7 @@ async def test_concurrent_users_reusing_a_conversation_id_get_separate_history(
     history_chunks = [make_chunk(user.user_id, document_id=user.user_id) for user in users]
     repository = FakeRepository((current, *history_chunks))
     model = FakeTextModel()
+    question = "Which guide applies now?"
     for user, history_chunk in zip(users, history_chunks, strict=True):
         repository.messages[user.tenant_id, user.user_id, "shared"].extend(
             (
@@ -1683,19 +1898,26 @@ async def test_concurrent_users_reusing_a_conversation_id_get_separate_history(
                 ),
             )
         )
-        model.queue(FollowupClassification, FollowupClassification(is_followup_probability=0))
+        model.queue(FollowupClassification, FollowupClassification(is_followup_probability=1))
+        # Both turns keep the question as asked and answer with a fact from their own history.
+        model.queue(
+            ContextualizationOutput,
+            ContextualizationOutput(
+                standalone_question=question,
+                relevant_conversation_context=("The earlier guide was chosen.",),
+            ),
+        )
         queue_complete_answer(model, "Current edition [E1].")
     handler = build_orchestrator(
         model=model,
         repository=repository,
         vector_store=hit_store(),
         detector=ModelFollowupDetector(model=model, model_name="detector", max_output_tokens=128),
+        history_ref_limit=2,
     )
     await asyncio.gather(
         *(
-            handler.query(
-                user, QueryRequest(message=f"Guide for {user.user_id}?", conversation_id="shared")
-            )
+            handler.query(user, QueryRequest(message=question, conversation_id="shared"))
             for user in users
         )
     )
@@ -1704,16 +1926,24 @@ async def test_concurrent_users_reusing_a_conversation_id_get_separate_history(
     ]
     assert len(prompts) == 2
     for user, history_chunk in zip(users, history_chunks, strict=True):
-        (prompt,) = [p for p in prompts if p["current_message"] == f"Guide for {user.user_id}?"]
+        (prompt,) = [
+            p
+            for p in prompts
+            if p["conversation_history"][-1]["message"] == f"assistant: {user.user_id}"
+        ]
         assert [row["message"] for row in prompt["conversation_history"]] == [
             "user: Which guide?",
             f"assistant: {user.user_id}",
         ]
         messages = repository.messages[user.tenant_id, user.user_id, "shared"]
         assert len(messages) == 4
-        refs = messages[-1].evidence_refs
-        assert refs is not None
-        assert set(refs) == {EvidenceRef.from_chunk(current), EvidenceRef.from_chunk(history_chunk)}
+        # Each answer used its own history, so it inherits that user's evidence and no other.
+        saved = messages[-1].evidence_refs
+        assert saved is not None
+        assert set(saved) == {
+            EvidenceRef.from_chunk(current),
+            EvidenceRef.from_chunk(history_chunk),
+        }
 
 
 async def test_contaminated_generation_is_retried_in_isolation_without_repeating_retrieval(
@@ -2248,7 +2478,7 @@ async def test_blank_repair_cannot_replace_an_earlier_verified_partial(
         policy=PolicyConfig(verify_answers=True, max_strategies=1),
     )
 
-    response = await handler.query(identity, QueryRequest(message="Explain the feature"))
+    response = await handler.query(identity, QueryRequest(message=PARTS_QUESTION))
 
     assert response.status is ResultStatus.VERIFIED_PARTIAL
     assert response.answer.startswith("Advantages [1].")
@@ -2285,7 +2515,7 @@ async def test_unverifiable_complete_verdict_keeps_an_earlier_verified_partial(
         policy=PolicyConfig(max_strategies=2, verify_answers=True),
     )
 
-    response = await handler.query(identity, QueryRequest(message="Explain the feature"))
+    response = await handler.query(identity, QueryRequest(message=PARTS_QUESTION))
 
     # The unverifiable verdict only fails its own attempt, so the ladder ends normally.
     assert response.status is ResultStatus.VERIFIED_PARTIAL

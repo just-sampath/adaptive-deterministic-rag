@@ -151,7 +151,9 @@ class RetrievalConfig(ConfigModel):
     recall_sparse_k: int = Field(default=100, ge=1)
     recall_candidate_k: int = Field(default=80, ge=1)
     generation_k: int = Field(default=8, ge=1)
-    max_query_variants: int = Field(default=4, ge=1, le=10)
+    # Caps the primary recovery variants (accepted question, literal, keyword query), so 3 is
+    # the most that can take effect; decomposed queries have max_decomposed_queries.
+    max_query_variants: int = Field(default=3, ge=1, le=3)
     max_decomposed_queries: int = Field(default=3, ge=0, le=10)
     query_variant_concurrency: int = Field(default=4, ge=1, le=20)
     query_drift_threshold: float = Field(default=0.5, ge=0, le=1)

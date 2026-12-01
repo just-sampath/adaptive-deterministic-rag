@@ -10,8 +10,15 @@ from dataclasses import dataclass
 from models.domain import MAX_CITATION_OCCURRENCES, Chunk, Citation, CitationOccurrence, Source
 
 # Only evidence labels are markers; bracketed numbers and code indexing such as items[0] are text.
-_MARKER = re.compile(r"([ \t]*)\[\s*(E\d+(?:\s*,\s*E\d+)*)\s*\]")
-_LABEL = re.compile(r"E\d+")
+# A marker lists labels or label ranges, separated by commas, semicolons or "and":
+# [E1, E2], [E1; E3], [E1 and E2], [E1-E3].
+_LABEL_ITEM = r"E\d+(?:\s*[-\N{EN DASH}]\s*E\d+)?"
+_LABEL_SEPARATOR = r"(?:\s*[,;]\s*(?:and\s+)?|\s+and\s+)"
+_MARKER = re.compile(rf"([ \t]*)\[\s*({_LABEL_ITEM}(?:{_LABEL_SEPARATOR}{_LABEL_ITEM})*)\s*\]")
+_LABEL = re.compile(r"E(\d+)(?:\s*[-\N{EN DASH}]\s*E(\d+))?")
+# Labels number the packed passages, so a longer number is never one; it is not converted to int,
+# which keeps a model-written label of thousands of digits from raising.
+_MAX_LABEL_DIGITS = 6
 _CLOSING_PUNCTUATION = frozenset(".,;:!?)")
 
 
@@ -43,7 +50,11 @@ def citation_occurrences(answer: str) -> tuple[CitationOccurrence, ...] | None:
     occurrences: list[CitationOccurrence] = []
     for ordinal, match in enumerate(_MARKER.finditer(answer), 1):
         labels = _labels(match)
-        if ordinal > MAX_CITATION_OCCURRENCES or len(labels) > MAX_CITATION_OCCURRENCES:
+        if (
+            labels is None
+            or ordinal > MAX_CITATION_OCCURRENCES
+            or len(labels) > MAX_CITATION_OCCURRENCES
+        ):
             return None
         occurrences.append(
             CitationOccurrence(
@@ -117,7 +128,7 @@ def _number_chunks(answer: str, usable: Mapping[str, Chunk]) -> dict[str, int]:
 
     numbers: dict[str, int] = {}
     for match in _MARKER.finditer(answer):
-        for label in _labels(match):
+        for label in _labels(match) or ():
             chunk = usable.get(label)
             if chunk is not None and chunk.id not in numbers:
                 numbers[chunk.id] = len(numbers) + 1
@@ -129,7 +140,7 @@ def _cited_numbers(
     usable: Mapping[str, Chunk],
     numbers: Mapping[str, int],
 ) -> tuple[int, ...]:
-    cited = {numbers[usable[label].id] for label in _labels(match) if label in usable}
+    cited = {numbers[usable[label].id] for label in _labels(match) or () if label in usable}
     return tuple(sorted(cited))
 
 
@@ -195,5 +206,29 @@ def _unused_character(answer: str) -> str:
     return next(chr(code) for code in range(0xE000, 0xF900) if chr(code) not in answer)
 
 
-def _labels(match: re.Match[str]) -> tuple[str, ...]:
-    return tuple(_LABEL.findall(match.group(2)))
+def _labels(match: re.Match[str]) -> tuple[str, ...] | None:
+    """Return a marker's labels in writing order, each range expanded in ascending order.
+
+    Returns None for a range that can't be expanded within the occurrence limit, so the draft is
+    rejected and the renderer treats the marker as citing nothing.
+    """
+
+    labels: list[str] = []
+    for item in _LABEL.finditer(match.group(2)):
+        first, last = item.group(1), item.group(2)
+        if last is None:
+            labels.append(_label(first))
+            continue
+        if len(first) > _MAX_LABEL_DIGITS or len(last) > _MAX_LABEL_DIGITS:
+            return None
+        low, high = sorted((int(first), int(last)))
+        if high - low >= MAX_CITATION_OCCURRENCES:
+            return None
+        labels.extend(f"E{number}" for number in range(low, high + 1))
+    return tuple(labels)
+
+
+def _label(digits: str) -> str:
+    """Spell a label the way the prompt numbers evidence, so E01 is E1 as it is in a range."""
+
+    return f"E{int(digits)}" if len(digits) <= _MAX_LABEL_DIGITS else f"E{digits}"

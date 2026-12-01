@@ -350,7 +350,10 @@ async def test_embedding_waiters_share_the_leaders_retried_result() -> None:
     provider = _EmbeddingsFail()
     cache = EmbeddingCache(10, retry=_RETRY)
 
-    lookups = [asyncio.create_task(cache.get_or_create("query", provider)) for _ in range(3)]
+    lookups = [
+        asyncio.create_task(cache.get_or_create("query", provider, scope="tenant-a"))
+        for _ in range(3)
+    ]
     await asyncio.sleep(0)
     provider.release.set()
     results = await asyncio.gather(*lookups)
@@ -371,11 +374,11 @@ async def test_a_leader_out_of_time_for_its_retry_hands_the_call_to_a_waiter() -
     async def leader() -> EmbeddingResult:
         # Too little of this request's time is left for a retry.
         with deadline_scope(loop.time() + 0.5):
-            return await cache.get_or_create("query", provider)
+            return await cache.get_or_create("query", provider, scope="tenant-a")
 
     first = asyncio.create_task(leader())
     await asyncio.sleep(0)
-    waiter = asyncio.create_task(cache.get_or_create("query", provider))
+    waiter = asyncio.create_task(cache.get_or_create("query", provider, scope="tenant-a"))
     await asyncio.sleep(0)
     provider.release.set()
 
@@ -392,7 +395,10 @@ async def test_a_leader_that_used_its_retry_shares_the_failure() -> None:
     provider = _EmbeddingsFail(failures=2)
     cache = EmbeddingCache(10, retry=_RETRY)
 
-    lookups = [asyncio.create_task(cache.get_or_create("query", provider)) for _ in range(2)]
+    lookups = [
+        asyncio.create_task(cache.get_or_create("query", provider, scope="tenant-a"))
+        for _ in range(2)
+    ]
     await asyncio.sleep(0)
     provider.release.set()
     results = await asyncio.gather(*lookups, return_exceptions=True)

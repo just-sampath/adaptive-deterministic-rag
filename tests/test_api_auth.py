@@ -8,7 +8,7 @@ import pytest
 from starlette.requests import Request
 
 from models.domain import Identity
-from routes.dependencies import RouteContext, require_admin, require_debug_access, resolve_identity
+from routes.dependencies import RouteContext, require_debug_access, resolve_identity
 from utils.errors import AuthorizationError
 from utils.settings import Settings
 
@@ -22,7 +22,7 @@ def make_request(headers: dict[str, str]) -> Request:
     return Request({"type": "http", "method": "GET", "path": "/", "headers": encoded})
 
 
-async def test_trusted_headers_resolve_identity_and_admin_access(
+async def test_trusted_headers_resolve_identity_and_debug_access(
     make_settings: Callable[..., Settings],
 ) -> None:
     context = make_context(make_settings)
@@ -41,7 +41,6 @@ async def test_trusted_headers_resolve_identity_and_admin_access(
     assert identity.tenant_id == "tenant-a"
     assert identity.roles == frozenset({"reader", "administrator"})
     assert request.state.identity is identity
-    assert require_admin(identity, context) is identity
     assert require_debug_access(request, identity, context) is identity
 
 
@@ -105,13 +104,3 @@ def test_non_ascii_debug_token_fails_closed(
 
     with pytest.raises(AuthorizationError, match="Debug access token"):
         require_debug_access(request, identity, context)
-
-
-def test_admin_role_is_required_for_administrative_routes(
-    make_settings: Callable[..., Settings],
-    identity: Identity,
-) -> None:
-    context = make_context(make_settings)
-
-    with pytest.raises(AuthorizationError, match="Administrator role required"):
-        require_admin(identity, context)

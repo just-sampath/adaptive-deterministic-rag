@@ -139,6 +139,18 @@ def test_settings_reject_zero_fusion_weights(
         make_settings(retrieval={"dense_weight": 0, "sparse_weight": 0})
 
 
+@pytest.mark.parametrize(("value", "accepted"), [(0, False), (1, True), (3, True), (4, False)])
+def test_query_variant_cap_accepts_only_values_that_can_limit_the_primary_variants(
+    make_settings: Callable[..., Settings], value: int, accepted: bool
+) -> None:
+    # Recovery has at most three primary variants: accepted question, literal, keyword query.
+    if accepted:
+        assert make_settings(retrieval={"max_query_variants": value}).retrieval.max_query_variants
+    else:
+        with pytest.raises(ValidationError, match="max_query_variants"):
+            make_settings(retrieval={"max_query_variants": value})
+
+
 def test_settings_reject_unknown_stable_configuration_key(
     make_settings: Callable[..., Settings],
 ) -> None:

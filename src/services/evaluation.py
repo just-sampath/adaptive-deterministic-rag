@@ -283,9 +283,10 @@ def _verify_attributions(
             valid = False
             continue
         seen.add(ordinal)
-        # A label repeated inside one group, as in [E1, E1], claims that passage once.
+        # A label repeated inside one group, as in [E1, E1], claims that passage once, and a
+        # label the judge repeats supports it once.
         claimed = tuple(dict.fromkeys(expected[ordinal]))
-        supported = assessment.supported_labels
+        supported = tuple(dict.fromkeys(assessment.supported_labels))
         # Only packed labels actually present at this location can enter a trace or repair prompt.
         safe = tuple(
             dict.fromkeys(label for label in supported if label in chunk_ids and label in claimed)

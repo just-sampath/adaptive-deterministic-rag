@@ -182,7 +182,7 @@ class HybridRetriever:
     ) -> SearchedQuery:
         """Encode the query and run its dense and sparse vector searches."""
 
-        encoded = await self._encoder.encode(query)
+        encoded = await self._encoder.encode(query, scope=identity.tenant_id)
         async with stage_timeout(self._retrieval_timeout_seconds):
             # Qdrant search is not a model call, so its tries have no operation rows.
             hits = await retry_transient(

@@ -34,11 +34,15 @@ class DatabaseInitializer:
         *,
         mongo: MongoConfig,
         index: VectorIndexSpec,
+        create_missing_index: bool,
     ) -> None:
         self._mongo_client = mongo_client
         self._qdrant_client = qdrant_client
         self._mongo = mongo
         self._index = index
+        # Only a local stack builds its own empty index. Elsewhere the indexer builds the
+        # physical collection and attaches the alias, so a missing alias is a deployment error.
+        self._create_missing_index = create_missing_index
 
     async def ensure_ready(self) -> None:
         """Initialize independent stores concurrently; a failure cancels the sibling."""
@@ -64,6 +68,12 @@ class DatabaseInitializer:
     async def _ensure_qdrant(self) -> None:
         try:
             attached = await self._check_alias()
+            if not attached and not self._create_missing_index:
+                raise ProviderResponseError(
+                    f"Qdrant alias {self._index.alias} does not exist; build "
+                    f"{self._index.physical_collection} and point the alias at it before "
+                    "starting the API"
+                )
             if not await self._qdrant_client.collection_exists(self._index.physical_collection):
                 await self._create_physical_collection()
             info = await self._qdrant_client.get_collection(self._index.physical_collection)
