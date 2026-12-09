@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -52,7 +53,7 @@ from models.domain import (
 from providers.sparse import Bm25SparseEncoder
 from services.citations import CitationRenderer
 from services.context import ContextBuilder, ContextPacker, StructuralCompleter, utf8_byte_count
-from services.contracts import FollowupDetector
+from services.contracts import FollowupDetector, Reranker
 from services.encoding import EmbeddingCache, HybridQueryEncoder
 from services.evaluation import GenerationService, OnlineEvaluator
 from services.followup import ModelFollowupDetector
@@ -68,6 +69,7 @@ from tests.fakes import (
     FakeVectorSearch,
     make_chunk,
 )
+from tests.test_cohere_rerank_budget import _reranker
 from tests.test_transport import TRUSTED_HEADERS, make_app, make_context
 from utils.errors import (
     OperationTimeoutError,
@@ -334,7 +336,7 @@ def build_orchestrator(
     timeouts: TimeoutConfig | None = None,
     detector: FollowupDetector | None = None,
     inline_citations: bool = True,
-    reranker: FakeReranker | None = None,
+    reranker: Reranker | None = None,
     max_neighbors: int = 0,
     contextualization: ContextualizationConfig | None = None,
     history_ref_limit: int = 8,
@@ -2633,6 +2635,81 @@ async def test_a_failed_rerank_answers_from_the_fusion_order(identity: Identity)
     (attempt,) = repository.traces[response.request_id].attempts
     assert attempt.candidates[0].reranker_score is None
     assert attempt.packed_chunk_ids == (CHUNK_ID,)
+
+
+@pytest.mark.parametrize("cohere_status", [200, 503], ids=["ranked-plus-fusion", "fusion-fallback"])
+async def test_rerank_cap_keeps_full_evidence_and_citations_at_the_query_endpoint(
+    make_settings: Callable[..., Settings], cohere_status: int
+) -> None:
+    first = make_chunk(CHUNK_ID, text="First reference says audits last 30 days.")
+    second = make_chunk(
+        "00000000-0000-0000-0000-000000000002",
+        document_id="doc-b",
+        text="Second reference says customers can renew their subscription monthly.",
+    )
+    repository = FakeRepository((first, second))
+    store = hit_store()
+    store.dense_hits.append(SearchHit(chunk_id=second.id, score=0.5, rank=2))
+    model = FakeTextModel()
+    model.queue(
+        GenerationDraft,
+        GenerationDraft(answer="Audits last 30 days [E1]. Customers can renew monthly [E2]."),
+    )
+    model.queue(AttributedFaithfulness, _attributed(("E1",), ("E2",), verified=("E1", "E2")))
+    model.queue(CompletenessEvaluation, _complete_evaluation())
+    telemetry = _RecordingTelemetry(repository)
+    settings = make_settings(
+        reranker={
+            "provider": "fake",
+            "max_passage_utf8_bytes": 6,
+            "max_total_passage_utf8_bytes": 6,
+        }
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["documents"] == ["First "] and body["top_n"] == 1
+        return httpx.Response(
+            cohere_status, json={"results": [{"index": 0, "relevance_score": 0.91}]}
+        )
+
+    async with _reranker(settings.reranker, reply) as reranker:
+        handler = build_orchestrator(
+            model=model,
+            repository=repository,
+            vector_store=store,
+            reranker=reranker,
+            telemetry=telemetry,
+            policy=PolicyConfig(verify_answers=True),
+        )
+        app = make_app(make_context(settings, query=handler, repository=repository))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://rag.test"
+        ) as client:
+            response = await client.post(
+                "/v1/rag/query", headers=TRUSTED_HEADERS, json={"message": "What are the policies?"}
+            )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == ResultStatus.COMPLETE.value
+    assert body["metadata"]["degraded"] is False
+    assert [item["document_id"] for item in body["citations"]] == ["doc-a", "doc-b"]
+    (prompt,) = _generation_payloads(model)
+    assert prompt["evidence"] == [
+        {"evidence_label": "E1", **first.passage_fields()},
+        {"evidence_label": "E2", **second.passage_fields()},
+    ]
+    (attempt,) = repository.traces[body["request_id"]].attempts
+    assert attempt.packed_chunk_ids == (first.id, second.id)
+    assert attempt.candidates[0].reranker_score == (0.91 if cohere_status == 200 else None)
+    assert attempt.candidates[1].reranker_score is None
+    assert attempt.candidates[1].reranker_rank is None
+    assert telemetry.named("rag.stage.fallback") == (
+        []
+        if cohere_status == 200
+        else [{"stage": "rerank", "reason": "transient", "strategy": HAPPY.value}]
+    )
 
 
 async def test_a_failed_embedding_searches_sparse_only_with_the_same_filters(

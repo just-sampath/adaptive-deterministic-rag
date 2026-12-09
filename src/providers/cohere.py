@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Sequence
+from itertools import islice
 from typing import Any
 
 import httpx
@@ -18,6 +19,7 @@ from utils.errors import (
 )
 from utils.request_context import observe_response, operation
 from utils.retry import retry_after_seconds
+from utils.settings import RerankerConfig
 
 # Our choice of retryable statuses, read against https://docs.cohere.com/reference/errors: 429 is
 # its rate limit, and 499 is a request cancelled on Cohere's side, which the page says to try
@@ -32,11 +34,13 @@ class CohereReranker:
         self,
         *,
         api_key: str,
-        model: str,
+        config: RerankerConfig,
         base_url: str,
         timeout_seconds: float,
     ) -> None:
-        self._model = model
+        self._model = config.model
+        self._passage_bytes = config.max_passage_utf8_bytes
+        self._total_passage_bytes = config.max_total_passage_utf8_bytes
         self._client = httpx.AsyncClient(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}", "X-Client-Name": "adaptive-rag"},
@@ -53,8 +57,13 @@ class CohereReranker:
         chunks: Sequence[RankedChunk],
         top_n: int,
     ) -> RerankResult:
-        if not chunks:
+        if not chunks or top_n <= 0:
             return RerankResult([], request_id=None, metering=None)
+        positions, passages = _bounded_passages(
+            chunks, self._passage_bytes, self._total_passage_bytes
+        )
+        if not passages:
+            return RerankResult(_fusion_tail(chunks, set(), top_n), request_id=None, metering=None)
         with operation("rerank", self._model, provider="cohere", adapter=True):
             try:
                 response = await self._client.post(
@@ -62,8 +71,8 @@ class CohereReranker:
                     json={
                         "model": self._model,
                         "query": query,
-                        "documents": [item.chunk.text for item in chunks],
-                        "top_n": min(top_n, len(chunks)),
+                        "documents": passages,
+                        "top_n": min(top_n, len(passages)),
                     },
                 )
                 response.raise_for_status()
@@ -108,7 +117,7 @@ class CohereReranker:
                 if (
                     not isinstance(index, int)
                     or isinstance(index, bool)
-                    or not 0 <= index < len(chunks)
+                    or not 0 <= index < len(passages)
                     or index in seen
                 ):
                     msg = "Cohere returned an invalid or duplicate document index"
@@ -123,14 +132,52 @@ class CohereReranker:
                     raise ProviderResponseError(msg)
                 seen.add(index)
                 reranked.append(
-                    chunks[index].model_copy(
+                    chunks[positions[index]].model_copy(
                         update={"reranker_score": float(score), "reranker_rank": rank}
                     )
                 )
-            return RerankResult(reranked, request_id=request_id, metering=metering)
+            if len(passages) < len(chunks) and len(reranked) < top_n:
+                scored_positions = {positions[index] for index in seen}
+                reranked.extend(_fusion_tail(chunks, scored_positions, top_n - len(reranked)))
+            return RerankResult(reranked[:top_n], request_id=request_id, metering=metering)
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+def _bounded_passages(
+    chunks: Sequence[RankedChunk], passage_bytes: int, total_bytes: int
+) -> tuple[list[int], list[str]]:
+    """Project already authorized candidates, in fusion order, for this HTTP call only."""
+    positions: list[int] = []
+    passages: list[str] = []
+    remaining = total_bytes
+    for position, item in enumerate(chunks):
+        if remaining == 0:
+            break
+        limit = min(remaining, passage_bytes)
+        text = item.chunk.text
+        # Bound encoding work too: a character takes at least one byte. Strict encoding means
+        # the only bytes ignored by decoding can be an incomplete code point at the cut.
+        excerpt = text[:limit].encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+        if text and not excerpt:
+            continue
+        positions.append(position)
+        passages.append(excerpt)
+        remaining -= len(excerpt.encode("utf-8"))
+    return positions, passages
+
+
+def _fusion_tail(
+    chunks: Sequence[RankedChunk], scored_positions: set[int], slots: int
+) -> list[RankedChunk]:
+    return [
+        item.model_copy(update={"reranker_score": None, "reranker_rank": None})
+        for item in islice(
+            (item for position, item in enumerate(chunks) if position not in scored_positions),
+            slots,
+        )
+    ]
 
 
 def _status_error(response: httpx.Response) -> ProviderError:

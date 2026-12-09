@@ -145,7 +145,9 @@ Settings validation accepts `context.tokenizer_encoding: o200k_base` only when
 `context.tokenizer_verified_for` exactly matches `ai.generation_model`. Before constructing
 external clients, the container loads the vocabulary from `.tokenizer/o200k_base.tiktoken`,
 verifies its SHA-256 and constructs the ordinary-text counter once. A missing or corrupt asset
-fails startup. Byte mode skips the asset and requires a null verification setting.
+fails startup. Byte mode skips the asset and requires a null verification setting. The separate
+Cohere passage limits are validated positive integers; the aggregate limit must be at least the
+per-passage limit. Neither setting uses the generation tokenizer.
 
 `DatabaseInitializer.ensure_ready` initializes MongoDB and Qdrant concurrently.
 
@@ -347,6 +349,16 @@ metadata cannot confirm a nested path. Qdrant already applied the same filters, 
 that fails them means the payload and MongoDB metadata disagree. The retriever drops it and the
 handler emits `rag.retrieval.metadata_mismatch` with the strategy and the count.
 
+The Cohere adapter walks the authorized candidates in fusion order and submits UTF-8 prefixes
+within `reranker.max_passage_utf8_bytes` and `reranker.max_total_passage_utf8_bytes`. It skips any
+candidate whose first character cannot fit in the available bytes and stops when the budget is
+spent. The two limits charge passage text only, not the query, JSON framing or escapes. Cohere's
+response indexes point into the submitted list and are mapped back to the original chunks. When
+the budget omits candidates, unscored originals fill the remaining result slots in fusion order.
+If nothing fits, no call is made and the results stay in fusion order. This is separate from the
+failure fallback, which keeps the entire fusion order after a failed provider call. Prefixes are
+used only in the rerank call, never for packing, evidence rechecks, or citations.
+
 Packing preserves neighbor order and requires its anchor seed to fit. The context builder
 offloads one packing batch, and the packer charges each passage the greater of its declared
 count and the local measurement. The default counter measures UTF-8 bytes. A verified tokenizer
@@ -464,7 +476,7 @@ user who made the request or to the administrator role; any other trace returns 
 | `SparseEncoder` | In-repo BM25 (`Bm25SparseEncoder`) | Add encoder + `SparseEncoderName` member + resolver branch |
 | `QueryEncoder` | `HybridQueryEncoder` (dense provider + sparse encoder) | A single-pass encoder such as BGE-M3 implements it directly; a new fingerprint means reindexing into a new physical collection, then switching the alias |
 | `VectorSearch` | Qdrant manager | Add manager + resolver branch; the initializer and seed writer are Qdrant-specific too |
-| `Reranker` | Cohere | Add adapter + resolver branch |
+| `Reranker` | Cohere, with an adapter-local passage byte budget | Add adapter + resolver branch |
 | `FollowupDetector` | `model` (structured classification through `TextModel`), `heuristic`, `always` | Add detector + `FollowupDetectorName` member + resolver branch |
 | `TelemetrySink` | MongoDB | Add sink + resolver branch |
 | `HealthCheck` | MongoDB health manager, Qdrant vector manager | Add a check to the readiness handler |

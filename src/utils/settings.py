@@ -137,6 +137,14 @@ class VectorStoreConfig(ConfigModel):
 class RerankerConfig(ConfigModel):
     provider: str = "cohere"
     model: str = "rerank-v4.0-pro"
+    max_passage_utf8_bytes: int = Field(default=2_048, strict=True, gt=0)
+    max_total_passage_utf8_bytes: int = Field(default=65_536, strict=True, gt=0)
+
+    @model_validator(mode="after")
+    def validate_passage_byte_limits(self) -> RerankerConfig:
+        if self.max_total_passage_utf8_bytes < self.max_passage_utf8_bytes:
+            raise ValueError("max_total_passage_utf8_bytes cannot be below max_passage_utf8_bytes")
+        return self
 
 
 class RetrievalConfig(ConfigModel):

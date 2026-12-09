@@ -252,7 +252,7 @@ def _build_clients(settings: Settings, resources: list[AsyncCloseable]) -> _Clie
     reranker = _track(
         CohereReranker(
             api_key=settings.external.cohere_api_key.get_secret_value(),
-            model=settings.reranker.model,
+            config=settings.reranker,
             base_url=settings.external.cohere_base_url,
             timeout_seconds=settings.timeouts.reranking_seconds,
         ),
