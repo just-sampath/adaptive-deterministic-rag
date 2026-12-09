@@ -33,6 +33,7 @@ from utils.errors import (
     TransientProviderError,
 )
 from utils.request_context import collect_operations, observed_call
+from utils.settings import RerankerConfig
 
 _Handler2 = Callable[[httpx2.Request], httpx2.Response]
 _Handler = Callable[[httpx.Request], httpx.Response]
@@ -106,7 +107,10 @@ def _chunk() -> RankedChunk:
 
 async def _rerank(handler: _Handler) -> object:
     reranker = CohereReranker(
-        api_key="test-key", model="rerank-test", base_url="http://cohere.test", timeout_seconds=1
+        api_key="test-key",
+        config=RerankerConfig(model="rerank-test"),
+        base_url="http://cohere.test",
+        timeout_seconds=1,
     )
     await reranker.close()
     reranker._client = httpx.AsyncClient(

@@ -166,7 +166,7 @@ async def smoke_test(settings: Settings) -> bool:
     )
     reranker = CohereReranker(
         api_key=settings.external.cohere_api_key.get_secret_value(),
-        model=settings.reranker.model,
+        config=settings.reranker,
         base_url=settings.external.cohere_base_url,
         timeout_seconds=settings.timeouts.reranking_seconds,
     )

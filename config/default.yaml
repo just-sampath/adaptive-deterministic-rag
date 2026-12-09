@@ -51,6 +51,9 @@ vector_store:
 reranker:
   provider: cohere
   model: rerank-v4.0-pro
+  # Application budgets for passage text, not Cohere token or JSON body limits.
+  max_passage_utf8_bytes: 2048
+  max_total_passage_utf8_bytes: 65536
 
 retrieval:
   fusion_strategy: rrf

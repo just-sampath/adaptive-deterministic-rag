@@ -93,6 +93,41 @@ def test_committed_default_yaml_matches_code_defaults() -> None:
         assert default.model_dump(mode="json") == configured, section
 
 
+def test_rerank_passage_byte_limits_load_from_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "default.yaml"
+    path.write_text(
+        "ai:\n  provider: fake\nreranker:\n  provider: fake\n"
+        "  max_passage_utf8_bytes: 1234\n  max_total_passage_utf8_bytes: 1234\n"
+    )
+    settings = load_settings(
+        ExternalSettings(_env_file=None, app_env=Environment.TEST, config_dir=tmp_path)
+    )
+    assert settings.reranker.max_passage_utf8_bytes == 1234
+    assert settings.reranker.max_total_passage_utf8_bytes == 1234
+
+
+@pytest.mark.parametrize("key", ["max_passage_utf8_bytes", "max_total_passage_utf8_bytes"])
+@pytest.mark.parametrize("value", [0, -1, True, 2000.0, "2000", None])
+def test_rerank_passage_byte_limits_require_positive_integers(
+    make_settings: Callable[..., Settings], key: str, value: object
+) -> None:
+    with pytest.raises(ValidationError, match=key):
+        make_settings(reranker={"provider": "fake", key: value})
+
+
+def test_rerank_total_limit_must_fit_at_least_one_full_passage_budget(
+    make_settings: Callable[..., Settings],
+) -> None:
+    with pytest.raises(ValidationError, match="max_total_passage_utf8_bytes cannot be below"):
+        make_settings(
+            reranker={
+                "provider": "fake",
+                "max_passage_utf8_bytes": 9,
+                "max_total_passage_utf8_bytes": 8,
+            }
+        )
+
+
 def test_environment_loader_does_not_use_legacy_rag_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

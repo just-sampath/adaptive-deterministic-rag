@@ -11,8 +11,8 @@ and terminal states.
 ## Current scope
 
 - `POST /v1/rag/query` for conversational or standalone RAG queries.
-- Dense and BM25 sparse Qdrant search, rank fusion, MongoDB authorization hydration, Cohere
-  reranking, structural context completion, bounded context packing, grounded generation, and
+- Dense and BM25 sparse Qdrant search, rank fusion, MongoDB authorization hydration, input-bounded
+  Cohere reranking, structural context completion, bounded context packing, grounded generation, and
   parallel faithfulness/completeness evaluation.
 - Follow-up detection and a pre-search check that preserves recognized identifiers and numeric
   constraints. Generation and evaluation use the caller's literal question on every attempt.
@@ -88,8 +88,8 @@ again in rank order without the share limit, still within the overall budget and
 neighbor limits, so the share limit spreads the budget across documents without leaving it
 unused. Setting `context.max_neighbors_per_seed` to zero skips
 neighbor lookups.
-The seed estimates its stored count as one per four characters, rounded up. Reranker inputs and
-the rest of the generation prompt are outside this passage budget.
+The seed estimates its stored count as one per four characters, rounded up. Cohere has a separate
+passage budget. The rest of the generation prompt is outside the evidence packing budget.
 
 ## Configuration model
 
@@ -115,6 +115,22 @@ cannot silently select a default.
 Confirm the deployed generation model's encoding before enabling tokenizer mode. A model name
 change requires updating the verification setting after checking the new deployment. Compare
 required evidence coverage on held-out questions before enabling this mode in production.
+
+| Cohere rerank setting | Default | Meaning |
+| --- | --- | --- |
+| `reranker.max_passage_utf8_bytes` | `2048` | Maximum UTF-8 bytes of text sent for one candidate. |
+| `reranker.max_total_passage_utf8_bytes` | `65536` | Maximum sum of UTF-8 bytes across all candidate texts in one rerank call. |
+
+Both limits are positive integers, and the total cannot be smaller than the per-passage limit.
+The defaults give the 30-candidate happy path room for 2 KiB per candidate and let an 80-candidate
+recall attempt send more short passages rather than a fixed number of documents. These are
+application limits, not Cohere token limits or HTTP body limits: the query, JSON quoting and
+escaping, and other request fields are not counted. The adapter submits prefixes in fusion order,
+without splitting UTF-8 characters, and leaves unsent candidates available without a Cohere score
+after the scored results. If nothing fits, it keeps the fusion order without making a call.
+Generation still uses the full authorized chunks under its own packing rules. A lower cap can hide
+matches near the end of a passage or leave some candidates unscored, so check answer quality before
+lowering it. The byte budget does not predict Cohere's reported usage or charge.
 
 | Conversation history setting | Default | Meaning |
 | --- | --- | --- |
@@ -197,6 +213,7 @@ The complete environment surface is:
 APP_ENV=local
 CONFIG_DIR=config
 # Evidence packing is configured in YAML with context.tokenizer_encoding and context.tokenizer_verified_for.
+# Cohere passage limits are configured in YAML with reranker.max_passage_utf8_bytes and reranker.max_total_passage_utf8_bytes.
 # Conversation history writes are configured in YAML with contextualization.write_history_provenance.
 # Query rewrite diagnostics are configured in YAML with telemetry.write_query_intent_fields.
 # Answer verification is configured in YAML with policy.verify_answers.
